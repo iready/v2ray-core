@@ -136,6 +136,14 @@ func (s *QUICNameServer) updateIP(req *dnsRequest, ipRec *IPRecord) {
 	if updated {
 		s.ips[req.domain] = rec
 	}
+	var aIPs []net.IP
+	if updated && req.reqType == dnsmessage.TypeA && rec.A != nil {
+		for _, addr := range rec.A.IP {
+			if ip := addr.IP(); len(ip) > 0 {
+				aIPs = append(aIPs, append(net.IP(nil), ip...))
+			}
+		}
+	}
 	switch req.reqType {
 	case dnsmessage.TypeA:
 		s.pub.Publish(req.domain+"4", nil)
@@ -143,6 +151,7 @@ func (s *QUICNameServer) updateIP(req *dnsRequest, ipRec *IPRecord) {
 		s.pub.Publish(req.domain+"6", nil)
 	}
 	s.Unlock()
+	NotifyARecordBypass(req.domain, aIPs)
 	common.Must(s.cleanup.Start())
 }
 

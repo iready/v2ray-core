@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	gonet "net"
 
 	core "github.com/v2fly/v2ray-core/v5"
 	"github.com/v2fly/v2ray-core/v5/app/proxyman"
@@ -18,6 +19,7 @@ import (
 	"github.com/v2fly/v2ray-core/v5/features/outbound"
 	"github.com/v2fly/v2ray-core/v5/features/policy"
 	"github.com/v2fly/v2ray-core/v5/features/stats"
+	"github.com/v2fly/v2ray-core/v5/main/z/connlog"
 	"github.com/v2fly/v2ray-core/v5/proxy"
 	"github.com/v2fly/v2ray-core/v5/transport"
 	"github.com/v2fly/v2ray-core/v5/transport/internet"
@@ -151,6 +153,36 @@ func (h *Handler) Tag() string {
 
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
+	recID := connlog.Begin(h.tag, outboundTarget(ctx))
+	if !isEgressTapBypass(ctx) {
+		if ob := session.OutboundFromContext(ctx); ob != nil && ob.Target.IsValid() && ob.Target.Network == net.Network_TCP {
+			if shouldTap, tap := getEgressTap(); shouldTap != nil && tap != nil && shouldTap(h.tag, ob.Target) {
+				clientConn := net.NewConnection(net.ConnectionInputMulti(link.Writer), net.ConnectionOutputMulti(link.Reader))
+				dialUpstream := func(dctx context.Context, target net.Destination) (gonet.Conn, error) {
+					dctx = withEgressTapBypass(dctx)
+					dctx = session.ContextWithOutbound(dctx, &session.Outbound{Target: target})
+					opts := pipe.OptionsFromContext(dctx)
+					upR, upW := pipe.New(opts...)
+					dnR, dnW := pipe.New(opts...)
+					go h.dispatchDirect(dctx, &transport.Link{Reader: upR, Writer: dnW}, "")
+					return net.NewConnection(net.ConnectionInputMulti(upW), net.ConnectionOutputMulti(dnR)), nil
+				}
+				err := tap(ctx, h.tag, ob.Target, clientConn, dialUpstream)
+				connlog.End(recID, err)
+				if err != nil {
+					common.Interrupt(link.Writer)
+				} else {
+					common.Must(common.Close(link.Writer))
+				}
+				common.Interrupt(link.Reader)
+				return
+			}
+		}
+	}
+	h.dispatchDirect(ctx, link, recID)
+}
+
+func (h *Handler) dispatchDirect(ctx context.Context, link *transport.Link, recID string) {
 	if h.senderSettings != nil && h.senderSettings.DomainStrategy != proxyman.SenderConfig_AS_IS {
 		outbound := session.OutboundFromContext(ctx)
 		if outbound == nil {
@@ -166,22 +198,43 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	if h.mux != nil && (h.mux.Enabled || session.MuxPreferedFromContext(ctx)) {
 		if err := h.mux.Dispatch(ctx, link); err != nil {
 			err := newError("failed to process mux outbound traffic").Base(err)
+			if recID != "" {
+				connlog.End(recID, err)
+				connlog.Note(h.tag, outboundTarget(ctx), err)
+			}
 			session.SubmitOutboundErrorToOriginator(ctx, err)
 			err.WriteToLog(session.ExportIDToError(ctx))
 			common.Interrupt(link.Writer)
+		} else if recID != "" {
+			connlog.End(recID, nil)
 		}
 	} else {
 		if err := h.proxy.Process(ctx, link, h); err != nil {
 			// Ensure outbound ray is properly closed.
 			err := newError("failed to process outbound traffic").Base(err)
+			if recID != "" {
+				connlog.End(recID, err)
+				connlog.Note(h.tag, outboundTarget(ctx), err)
+			}
 			session.SubmitOutboundErrorToOriginator(ctx, err)
 			err.WriteToLog(session.ExportIDToError(ctx))
 			common.Interrupt(link.Writer)
 		} else {
+			if recID != "" {
+				connlog.End(recID, nil)
+			}
 			common.Must(common.Close(link.Writer))
 		}
 		common.Interrupt(link.Reader)
 	}
+}
+
+func outboundTarget(ctx context.Context) string {
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil || !ob.Target.IsValid() {
+		return ""
+	}
+	return ob.Target.String()
 }
 
 // Address implements internet.Dialer.

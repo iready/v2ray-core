@@ -163,6 +163,14 @@ func (s *ClassicNameServer) updateIP(domain string, newRec record) {
 	if updated {
 		s.ips[domain] = rec
 	}
+	var aIPs []net.IP
+	if updated && newRec.A != nil {
+		for _, addr := range newRec.A.IP {
+			if ip := addr.IP(); len(ip) > 0 {
+				aIPs = append(aIPs, append(net.IP(nil), ip...))
+			}
+		}
+	}
 	if newRec.A != nil {
 		s.pub.Publish(domain+"4", nil)
 	}
@@ -170,6 +178,7 @@ func (s *ClassicNameServer) updateIP(domain string, newRec record) {
 		s.pub.Publish(domain+"6", nil)
 	}
 	s.Unlock()
+	NotifyARecordBypass(domain, aIPs)
 	common.Must(s.cleanup.Start())
 }
 

@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/v2fly/v2ray-core/v5/common/task"
 	"github.com/v2fly/v2ray-core/v5/features/dns"
 	"github.com/v2fly/v2ray-core/v5/features/policy"
+	"github.com/v2fly/v2ray-core/v5/main/z/applog"
 	"github.com/v2fly/v2ray-core/v5/transport"
 	"github.com/v2fly/v2ray-core/v5/transport/internet"
 )
@@ -97,6 +99,38 @@ func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager polic
 
 func (h *Handler) isOwnLink(ctx context.Context) bool {
 	return h.ownLinkVerifier != nil && h.ownLinkVerifier.IsOwnLink(ctx)
+}
+
+func isTunVirtualReverseName(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "" {
+		return false
+	}
+	if !strings.HasSuffix(s, ".") {
+		s += "."
+	}
+	return strings.HasSuffix(s, ".19.172.in-addr.arpa.") ||
+		strings.HasSuffix(s, ".18.198.in-addr.arpa.") ||
+		strings.HasSuffix(s, ".19.198.in-addr.arpa.")
+}
+
+func parseTunVirtualPTRQuery(b []byte) (id uint16, q dnsmessage.Question, ok bool) {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(b)
+	if err != nil {
+		return 0, dnsmessage.Question{}, false
+	}
+	question, err := parser.Question()
+	if err != nil {
+		return 0, dnsmessage.Question{}, false
+	}
+	if question.Type != dnsmessage.TypePTR {
+		return 0, dnsmessage.Question{}, false
+	}
+	if !isTunVirtualReverseName(question.Name.String()) {
+		return 0, dnsmessage.Question{}, false
+	}
+	return header.ID, question, true
 }
 
 func parseIPQuery(b []byte) (r bool, domain string, id uint16, qType dnsmessage.Type) {
@@ -203,6 +237,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			timer.Update()
 
 			if !h.isOwnLink(ctx) {
+				if ptrID, ptrQ, ok := parseTunVirtualPTRQuery(b.Bytes()); ok {
+					b.Release()
+					h.handleNXDomain(ptrID, ptrQ, writer)
+					continue
+				}
 				isIPQuery, domain, id, qType := parseIPQuery(b.Bytes())
 				if isIPQuery || h.nonIPQuery != "drop" {
 					if domain, err := strmatcher.ToDomain(domain); err == nil {
@@ -254,11 +293,15 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 		ttl = h.config.ResponseTtl
 	}
 
+	lookupAt := time.Now()
 	switch qType {
 	case dnsmessage.TypeA:
 		ips, err = h.ipv4Lookup.LookupIPv4(domain)
 	case dnsmessage.TypeAAAA:
 		ips, err = h.ipv6Lookup.LookupIPv6(domain)
+	}
+	if d := time.Since(lookupAt); d >= 300*time.Millisecond || err != nil {
+		applog.LimitedPrintf("dns:"+qType.String()+":"+domain, "dns %s %s 用时 %s ips=%d err=%v", domain, qType, d.Round(time.Millisecond), len(ips), err)
 	}
 
 	rcode := dns.RCodeFromError(err)
@@ -307,6 +350,34 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 
 	if err := writer.WriteMessage(b); err != nil {
 		newError("write IP answer").Base(err).WriteToLog()
+	}
+}
+
+func (h *Handler) handleNXDomain(id uint16, q dnsmessage.Question, writer dns_proto.MessageWriter) {
+	b := buf.New()
+	rawBytes := b.Extend(buf.Size)
+	builder := dnsmessage.NewBuilder(rawBytes[:0], dnsmessage.Header{
+		ID:                 id,
+		RCode:              dnsmessage.RCodeNameError,
+		RecursionAvailable: true,
+		RecursionDesired:   true,
+		Response:           true,
+	})
+	builder.EnableCompression()
+	common.Must(builder.StartQuestions())
+	common.Must(builder.Question(q))
+	common.Must(builder.StartAnswers())
+
+	msgBytes, err := builder.Finish()
+	if err != nil {
+		newError("pack message").Base(err).WriteToLog()
+		b.Release()
+		return
+	}
+	b.Resize(0, int32(len(msgBytes)))
+
+	if err := writer.WriteMessage(b); err != nil {
+		newError("write NXDOMAIN answer").Base(err).WriteToLog()
 	}
 }
 

@@ -277,6 +277,19 @@ func TestTCPDNSTunnel(t *testing.T) {
 	if r := cmp.Diff(rr.A[:], net.IP{8, 8, 8, 8}); r != "" {
 		t.Error(r)
 	}
+
+	// Verify TUN virtual PTR query returns NXDOMAIN immediately with echoed Question
+	mPtr := new(dns.Msg)
+	mPtr.Id = dns.Id()
+	mPtr.RecursionDesired = true
+	mPtr.Question = []dns.Question{{Name: "1.0.19.172.in-addr.arpa.", Qtype: dns.TypePTR, Qclass: dns.ClassINET}}
+	ptrResp, _, err := c.Exchange(mPtr, "127.0.0.1:"+serverPort.String())
+	if err != nil {
+		t.Fatalf("PTR exchange failed: %v", err)
+	}
+	if ptrResp.Rcode != dns.RcodeNameError || len(ptrResp.Question) != 1 || ptrResp.Question[0].Name != "1.0.19.172.in-addr.arpa." {
+		t.Fatalf("expected NXDOMAIN with echoed question, got: rcode=%v q=%+v", ptrResp.Rcode, ptrResp.Question)
+	}
 }
 
 func TestUDP2TCPDNSTunnel(t *testing.T) {
@@ -366,5 +379,18 @@ func TestUDP2TCPDNSTunnel(t *testing.T) {
 	}
 	if r := cmp.Diff(rr.A[:], net.IP{8, 8, 8, 8}); r != "" {
 		t.Error(r)
+	}
+
+	// Verify TUN virtual PTR query returns NXDOMAIN immediately with echoed Question
+	mPtr := new(dns.Msg)
+	mPtr.Id = dns.Id()
+	mPtr.RecursionDesired = true
+	mPtr.Question = []dns.Question{{Name: "1.0.19.172.in-addr.arpa.", Qtype: dns.TypePTR, Qclass: dns.ClassINET}}
+	ptrResp, _, err := c.Exchange(mPtr, "127.0.0.1:"+serverPort.String())
+	if err != nil {
+		t.Fatalf("PTR exchange failed: %v", err)
+	}
+	if ptrResp.Rcode != dns.RcodeNameError || len(ptrResp.Question) != 1 || ptrResp.Question[0].Name != "1.0.19.172.in-addr.arpa." {
+		t.Fatalf("expected NXDOMAIN with echoed question, got: rcode=%v q=%+v", ptrResp.Rcode, ptrResp.Question)
 	}
 }
