@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import { Activity, FileText, Globe2, Moon, Network, ScanSearch, Settings2, Stethoscope, Sun } from 'lucide-react'
+import { Activity, FileText, Globe2, Moon, Network, ScanSearch, Server, Settings2, Stethoscope, Sun } from 'lucide-react'
 import { fetchStatus } from '@/api/client'
 import { cn } from '@/lib/utils'
 
@@ -8,6 +8,7 @@ const navItems = [
   { to: '/', label: '状态', icon: Activity, end: true },
   { to: '/mitm', label: '抓包', icon: ScanSearch, end: false },
   { to: '/tun', label: 'TUN', icon: Network, end: false },
+  { to: '/servers', label: '服务配置', icon: Server, end: false },
   { to: '/diagnose', label: '排查', icon: Stethoscope, end: false },
   { to: '/domain-route', label: '域名录入', icon: Globe2, end: false },
   { to: '/log', label: '日志', icon: FileText, end: false },

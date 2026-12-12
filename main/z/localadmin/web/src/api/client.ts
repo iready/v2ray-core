@@ -201,6 +201,94 @@ export async function fetchConfig(): Promise<AgentConfig> {
   return data
 }
 
+export interface ServerConfigItem {
+  key: string
+  version: number
+  is_tun_owner: boolean
+  raw?: string
+  merged?: string
+}
+
+export interface ServerConfigDump {
+  version: number
+  tun_use: boolean
+  tun_owner?: string
+  tun_owner_candidates?: string[]
+  items: ServerConfigItem[]
+}
+
+export async function fetchServerConfig(): Promise<ServerConfigDump> {
+  const { data } = await api.get<{ source: string; dump: ServerConfigDump }>('/config/server')
+  return data.dump
+}
+
+// 可编辑服务端：由 wire 的 v2fly.agent.server_edit.* 透传。
+export interface EditableServerOwner {
+  name: string
+  contact?: string
+  managed_by?: string
+}
+
+export interface EditableServerSummary {
+  id: string
+  key: string
+  address: string
+  version: number
+  token_version: number
+  client_version: number | null
+  online: boolean
+  healthy: boolean
+  last_error: string
+  synced: boolean
+  shared_token_count: number
+}
+
+export interface EditableServerDocument {
+  id: string
+  key: string
+  address: string
+  version: number
+  outbound_tags: string[]
+  owner: EditableServerOwner
+  config: Record<string, unknown>
+}
+
+export interface EditableServerSaveResult {
+  server_id: string
+  version: number
+  token_version: number
+  online: boolean
+  online_client_version: number | null
+  pushed?: number
+  offline_tokens?: Array<{ name: string }>
+}
+
+export async function fetchMyEditableServers(): Promise<{
+  owner: EditableServerOwner
+  rows: EditableServerSummary[]
+}> {
+  const { data } = await api.get('/my-servers')
+  return data
+}
+
+export async function fetchMyEditableServer(id: string): Promise<EditableServerDocument> {
+  const { data } = await api.get<EditableServerDocument>(`/my-servers/${encodeURIComponent(id)}`)
+  return data
+}
+
+export async function saveMyEditableServer(
+  id: string,
+  version: number,
+  config: Record<string, unknown>,
+): Promise<EditableServerSaveResult> {
+  const { data } = await api.put(
+    `/my-servers/${encodeURIComponent(id)}`,
+    { id, version, config },
+    { timeout: 45000 },
+  )
+  return data
+}
+
 export async function saveConfig(cfg: AgentConfig): Promise<AgentConfig> {
   const { data } = await api.put<AgentConfig>('/config', cfg)
   return data

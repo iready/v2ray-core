@@ -6,6 +6,7 @@ import LogPage from '@/features/log/log-page'
 import MitmPage from '@/features/mitm/mitm-page'
 import SettingsPage from '@/features/settings/settings-page'
 import StatusPage from '@/features/status/status-page'
+import ServersPage from '@/features/servers/servers-page'
 import TunPage from '@/features/tun/tun-page'
 
 export default function App() {
@@ -16,6 +17,7 @@ export default function App() {
         <Route path="diagnose" element={<DiagnosePage />} />
         <Route path="domain-route" element={<DomainRoutePage />} />
         <Route path="tun" element={<TunPage />} />
+        <Route path="servers" element={<ServersPage />} />
         <Route path="mitm" element={<MitmPage />} />
         <Route path="log" element={<LogPage />} />
         <Route path="settings" element={<SettingsPage />} />
