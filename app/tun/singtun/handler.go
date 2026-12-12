@@ -158,7 +158,13 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, source M.Socksad
 	defer LiveTCP.Add(-1)
 	defer conn.Close()
 
-	prepareOutboundBypass(destination.Addr)
+	// 仅当路由结果是直连时预置 OS 绕行。不能仅凭「进了 TUN 的真实 IP」就绕行：
+	// 共享 CDN IP 若将被代理，过早写主机路由会让后续代理流量跳过 TUN。
+	if destAddr := destination.Addr; destAddr.IsValid() && !IsFakeDNSAddr(destAddr) {
+		if tag, _ := h.resolveOutboundTag(N.NetworkTCP, source, destination); IsDirectOutboundTag(tag) {
+			prepareOutboundBypass(destAddr)
+		}
+	}
 
 	inboundCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: h.tag})
 	sessionPolicy := h.policyManager.ForLevel(h.userLevel)

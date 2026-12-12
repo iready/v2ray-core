@@ -6,4 +6,8 @@ import "net/netip"
 
 func ensureDirectBypassRoute(network, address string) {}
 
-func prepareChinaOutboundBypass(addr netip.Addr) {}
+func prepareDirectOutboundBypass(addr netip.Addr) {}
+
+func prepareChinaOutboundBypass(addr netip.Addr) {
+	prepareDirectOutboundBypass(addr)
+}

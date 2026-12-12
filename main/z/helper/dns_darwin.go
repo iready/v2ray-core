@@ -125,6 +125,9 @@ func isStaleTUNDNS(servers []string, tunIP string) bool {
 		singtun.DarwinDNSForwardIP: {},
 		singtun.DefaultTunIPv4:     {},
 	}
+	for _, legacy := range singtun.LegacyTunIPv4s {
+		allowed[strings.TrimSpace(legacy)] = struct{}{}
+	}
 	for _, server := range servers {
 		if _, ok := allowed[strings.TrimSpace(server)]; !ok {
 			return false

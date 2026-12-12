@@ -17,6 +17,7 @@ func TestIsFakeDNSAddr(t *testing.T) {
 		{"198.19.0.1", true},
 		{"183.61.248.73", false},
 		{"113.240.66.139", false},
+		{"100.127.0.1", false},
 		{"172.19.0.1", false},
 		{"127.0.0.1", false},
 		{"223.5.5.5", false},

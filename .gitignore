@@ -45,5 +45,7 @@ main/z/wire/certs/client.p12.pass
 
 # 本地打包专用：mTLS 证书材料（含客户端私钥）与构建变量，一律不入库
 本地打包特殊变量/
+本地打包特殊变量-*/
+*.p12
 /hook-deploy.log
 build/

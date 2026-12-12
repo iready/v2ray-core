@@ -50,7 +50,7 @@ func ConfigureSingtunProxyList(ownerRaw string) {
 	singtun.SetProxyListMode(enabled)
 	singtun.ClearBypassDecisionCache()
 	if enabled {
-		singtun.SetOutboundBypassPrepare(prepareChinaOutboundBypass)
+		singtun.SetOutboundBypassPrepare(prepareDirectOutboundBypass)
 		ConfigureChinaDNSBypassHook(true)
 	} else {
 		singtun.SetOutboundBypassPrepare(nil)

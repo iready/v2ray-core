@@ -20,7 +20,8 @@ import {
   type TunProfile,
 } from '@/api/client'
 
-const DEFAULT_TUN_IPV4 = '172.19.0.1'
+// 须与后端 singtun.DefaultTunIPv4 保持一致（CGNAT 100.64/10 内，避开办公室 172.19.x）。
+const DEFAULT_TUN_IPV4 = '100.127.0.1'
 const DEFAULT_TUN_PREFIX = 30
 
 function boolDefault(v: boolean | undefined, def: boolean): boolean {

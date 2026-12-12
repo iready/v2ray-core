@@ -90,8 +90,18 @@ func TestIsVirtualBindIfaceName(t *testing.T) {
 
 func TestLanBypassSkipsTunSubnet(t *testing.T) {
 	for _, cidr := range lanBypassNetworks() {
-		if cidr == "172.16.0.0/12" || cidr == "172.19.0.0/16" {
+		if cidr == "100.127.0.0/16" || cidr == "100.64.0.0/10" {
 			t.Fatalf("lan bypass must not cover TUN subnet, got %s", cidr)
 		}
+	}
+	found172 := false
+	for _, cidr := range lanBypassNetworks() {
+		if cidr == "172.16.0.0/12" {
+			found172 = true
+			break
+		}
+	}
+	if !found172 {
+		t.Fatal("lan bypass must cover 172.16.0.0/12 so office 172.19.x stays direct")
 	}
 }

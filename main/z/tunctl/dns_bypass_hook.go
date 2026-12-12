@@ -8,6 +8,7 @@ import (
 )
 
 // ConfigureChinaDNSBypassHook DNS 解析到国内 A 记录时预置 OS bypass。
+// 通用 A 记录钩子仍只处理 geoip:cn。海外直连不在 DNS 阶段绕行，避免把之后会被路由送到代理的真实 IP 提前放出 TUN。
 func ConfigureChinaDNSBypassHook(enabled bool) {
 	if !enabled {
 		coredns.ChinaBypassIPHook = nil

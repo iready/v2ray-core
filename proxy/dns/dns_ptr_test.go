@@ -24,6 +24,9 @@ func TestTunVirtualPTRReturnsNXDomain(t *testing.T) {
 		"10.0.18.198.in-addr.arpa.",
 		"254.1.19.198.in-addr.arpa.",
 		"1.0.19.172.IN-ADDR.ARPA.",
+		// 当前默认 TUN 100.127.0.1/30
+		"1.0.127.100.in-addr.arpa.",
+		"2.0.127.100.in-addr.arpa.",
 	}
 	for _, name := range positives {
 		if !isTunVirtualReverseName(name) {

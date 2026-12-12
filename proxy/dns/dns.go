@@ -109,9 +109,12 @@ func isTunVirtualReverseName(name string) bool {
 	if !strings.HasSuffix(s, ".") {
 		s += "."
 	}
+	// 100.127.0.1/30（本仓库 DefaultTunIPv4）反查域名为 1.0.127.100.in-addr.arpa，
+	// 即 CGNAT 100.64/10 的 127.100 段；必须与默认 TUN 段保持一致，否则 PTR 会漏到上游挂住。
 	return strings.HasSuffix(s, ".19.172.in-addr.arpa.") ||
 		strings.HasSuffix(s, ".18.198.in-addr.arpa.") ||
-		strings.HasSuffix(s, ".19.198.in-addr.arpa.")
+		strings.HasSuffix(s, ".19.198.in-addr.arpa.") ||
+		strings.HasSuffix(s, ".127.100.in-addr.arpa.")
 }
 
 func parseTunVirtualPTRQuery(b []byte) (id uint16, q dnsmessage.Question, ok bool) {

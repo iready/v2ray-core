@@ -94,7 +94,7 @@ func BuildOptions(input ConfigInput) (stun.Options, string, ConfigInput, []netip
 }
 
 func cidrListToInterfacePrefixes(cidrs []*routercommon.CIDR) (inet4, inet6 []netip.Prefix) {
-	// 接口地址保留主机位（如 172.19.0.1/30），不能 Masked 成网络地址 172.19.0.0。
+	// 接口地址保留主机位（如 100.127.0.1/30），不能 Masked 成网络地址。
 	return cidrListToPrefixes(cidrs, false)
 }
 
