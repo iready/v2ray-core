@@ -17,6 +17,7 @@ type Hooks struct {
 	OnSave          func(AgentConfig) error
 	OnReconnect     func() error
 	OnRebootstrap   func() error
+	OnReloadLocal   func() error
 	RequestShutdown func(string)
 }
 
@@ -109,8 +110,22 @@ func (h *Handler) GetTunStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, tunctl.Default().Status())
 }
 
+func (h *Handler) canReloadLocal() bool {
+	return h.hooks.OnReloadLocal != nil || h.hooks.OnRebootstrap != nil
+}
+
+func (h *Handler) reloadLocal() error {
+	if h.hooks.OnReloadLocal != nil {
+		return h.hooks.OnReloadLocal()
+	}
+	if h.hooks.OnRebootstrap != nil {
+		return h.hooks.OnRebootstrap()
+	}
+	return nil
+}
+
 func (h *Handler) PostTunEnable(c *gin.Context) {
-	if h.hooks.OnRebootstrap == nil {
+	if !h.canReloadLocal() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agent not ready"})
 		return
 	}
@@ -119,12 +134,14 @@ func (h *Handler) PostTunEnable(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	prev := profile
 	profile.Use = true
 	if err := h.persistTunProfile(profile); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.hooks.OnRebootstrap(); err != nil {
+	if err := h.reloadLocal(); err != nil {
+		_ = h.persistTunProfile(prev)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -132,7 +149,7 @@ func (h *Handler) PostTunEnable(c *gin.Context) {
 }
 
 func (h *Handler) PostTunDisable(c *gin.Context) {
-	if h.hooks.OnRebootstrap == nil {
+	if !h.canReloadLocal() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "agent not ready"})
 		return
 	}
@@ -141,12 +158,14 @@ func (h *Handler) PostTunDisable(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	prev := profile
 	profile.Use = false
 	if err := h.persistTunProfile(profile); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.hooks.OnRebootstrap(); err != nil {
+	if err := h.reloadLocal(); err != nil {
+		_ = h.persistTunProfile(prev)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

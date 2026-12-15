@@ -31,3 +31,21 @@ func DialPhysicalTCP(ctx context.Context, address string) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout, Control: bindPhysicalControl}
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 }
+
+// DialPhysicalContext 供控制面长连接（wire WebSocket）等在 TUN 活跃时绕过虚拟网卡直连物理口。
+// 未启用 dial-bind 时退化为普通系统直连；启用时通过 IP_UNICAST_IF / IP_BOUND_IF / SO_BINDTODEVICE 绑定物理网卡。
+func DialPhysicalContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if getDialBindIface() != "" {
+		if host, port, err := net.SplitHostPort(address); err == nil && net.ParseIP(host) == nil && !isLoopbackAddr(address) {
+			if ip, rerr := resolveCNHost(ctx, host); rerr == nil && ip != "" {
+				address = net.JoinHostPort(ip, port)
+			}
+		}
+	}
+	d := net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   bindPhysicalControl,
+	}
+	return d.DialContext(ctx, network, address)
+}

@@ -46,8 +46,8 @@ func (h *Handler) PutLogProfile(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if h.hooks.OnRebootstrap != nil {
-		if err := h.hooks.OnRebootstrap(); err != nil {
+	if h.canReloadLocal() {
+		if err := h.reloadLocal(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}

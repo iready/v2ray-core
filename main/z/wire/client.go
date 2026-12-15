@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -78,6 +79,11 @@ type HTTPFetchResult struct {
 
 // Dial 建立 WebSocket。需随后调用 Start() 再发 RPC。
 func Dial(wsURL, token, sign string, tls *TLSConfig) (*Client, error) {
+	return DialContext(context.Background(), wsURL, token, sign, tls, nil)
+}
+
+// DialContext 建立 WebSocket，支持上下文取消与自定义底层拨号器（如 TUN 活跃时绑定物理网卡）。
+func DialContext(ctx context.Context, wsURL, token, sign string, tls *TLSConfig, netDial func(ctx context.Context, network, addr string) (net.Conn, error)) (*Client, error) {
 	wsURL = normalizeWSURL(wsURL)
 	u, err := url.Parse(wsURL)
 	if err != nil {
@@ -86,7 +92,10 @@ func Dial(wsURL, token, sign string, tls *TLSConfig) (*Client, error) {
 	if !IsWSS(wsURL) {
 		tls = nil
 	}
-	dialer := &websocket.Dialer{HandshakeTimeout: 45 * time.Second}
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 45 * time.Second,
+		NetDialContext:   netDial,
+	}
 	if tls != nil {
 		goTLS, err := tls.goTLS(u.Hostname())
 		if err != nil {
@@ -94,7 +103,10 @@ func Dial(wsURL, token, sign string, tls *TLSConfig) (*Client, error) {
 		}
 		dialer.TLSClientConfig = goTLS
 	}
-	conn, _, err := dialer.Dial(u.String(), http.Header{})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn, _, err := dialer.DialContext(ctx, u.String(), http.Header{})
 	if err != nil {
 		return nil, err
 	}

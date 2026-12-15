@@ -251,6 +251,7 @@ func main() {
 			OnSave:          rt.onConfigSaved,
 			OnReconnect:     rt.onReconnect,
 			OnRebootstrap:   rt.rebootstrap,
+			OnReloadLocal:   rt.reloadLocalProfile,
 			RequestShutdown: rt.requestShutdown,
 		})
 		go func() {
@@ -570,6 +571,33 @@ func (rt *runtime) runAgentLoop(agentCtx context.Context, rs *rocket.RS, skipIni
 		},
 	})
 	return nil
+}
+
+func (rt *runtime) reloadLocalProfile() error {
+	cfg := rt.getAgentConfig()
+	rt.mu.Lock()
+	rs := rt.rs
+	rt.mu.Unlock()
+	if rs == nil {
+		return fmt.Errorf("agent 未初始化")
+	}
+	if cfg.EffectiveMode() == "local" {
+		if strings.TrimSpace(cfg.LocalConfig) == "" {
+			return fmt.Errorf("本地配置为空，请先到「运行配置」填写 v2fly JSON")
+		}
+		return rs.RebuildConfig(buildLocalConfigRes(cfg.LocalConfig))
+	}
+	// 开/关 TUN 或改本地日志覆盖只影响本地配置组装，优先复用已生效/缓存的服务端配置，
+	// 不强行断开并重连控制面（控制面暂不可达或网络波动时也不阻塞本地 TUN 切换）。
+	if cur := rs.LatestConfig(); isValidConfig(cur) {
+		return rs.RebuildConfig(cur)
+	}
+	if rt.store.Has() {
+		if local, err := rt.store.Load(); err == nil && isValidConfig(local.Config) {
+			return rs.RebuildConfig(local.Config)
+		}
+	}
+	return rt.rebootstrap()
 }
 
 func (rt *runtime) rebootstrap() error {

@@ -45,7 +45,7 @@ func (rs *RS) ConnectHello(ctx context.Context) (*pb.GetConfigRes, error) {
 	if wire.IsWSS(addr) && tls == nil {
 		log.Printf("wire dial 告警: %s 未加载 mTLS（agent 应为 tls.mode=embed）", addr)
 	}
-	client, err := wire.Dial(addr, token, sign, tls)
+	client, err := wire.DialContext(ctx, addr, token, sign, tls, tunctl.DialPhysicalContext)
 	if err != nil {
 		rs.setWireError(err)
 		tunctl.NoteWireDialResult(err)

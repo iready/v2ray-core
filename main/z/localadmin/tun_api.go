@@ -88,12 +88,16 @@ func (h *Handler) PutTunProfile(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	prev, prevErr := h.store.LoadTunProfile()
 	if err := h.persistTunProfile(incoming); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if h.hooks.OnRebootstrap != nil {
-		if err := h.hooks.OnRebootstrap(); err != nil {
+	if h.canReloadLocal() {
+		if err := h.reloadLocal(); err != nil {
+			if prevErr == nil {
+				_ = h.persistTunProfile(prev)
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}

@@ -411,6 +411,13 @@ func (x *RS) ServerSnapshotVersion() (map[string]*ServerInstance, int32) {
 }
 
 func (x *RS) Version() int32 { x.serversMu.RLock(); defer x.serversMu.RUnlock(); return x.TokenVersion }
+
+// LatestConfig 返回最近一次已应用的服务端配置快照，供本地开关（TUN/日志）热重建时复用，避免强依赖控制面重连。
+func (x *RS) LatestConfig() *pb.GetConfigRes {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+	return x.latestConfig
+}
 func (x *RS) stateChanged() {
 	if x.OnStateChange != nil {
 		x.OnStateChange()
