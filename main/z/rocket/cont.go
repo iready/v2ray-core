@@ -511,12 +511,17 @@ func (x *RS) startAllServers(servers map[string]*ServerInstance, tokenVersion in
 	log.Printf("TUN 启动检查: use=%v owner=%q needed=%v helper=%v",
 		profile.Use, ownerKey, tunNeeded, tunctl.Default().HelperInstalled())
 
-	if tunNeeded && !tunctl.HasValidProxyListRoutes(owner.RawJSON) {
-		return fmt.Errorf("proxy_list empty: refuse TUN (configure proxy_route_refs on server)")
-	}
 	started := make(map[string]*ServerInstance, len(servers))
 	if tunNeeded {
-		if err := x.startTUNOwner(owner, servers); err != nil {
+		if !tunctl.HasValidProxyListRoutes(owner.RawJSON) {
+			cause := fmt.Errorf("proxy_list empty: refuse TUN (configure proxy_route_refs on server)")
+			log.Printf("TUN 代理规则为空，降级为无 TUN 启动: %v", cause)
+			if err := x.startOwnerWithoutTUN(owner, cause); err != nil {
+				log.Printf("TUN 降级启动失败: %v", err)
+			} else {
+				started[ownerKey] = owner
+			}
+		} else if err := x.startTUNOwner(owner, servers); err != nil {
 			log.Printf("TUN 所属实例启动失败: %v", err)
 		} else {
 			started[ownerKey] = owner

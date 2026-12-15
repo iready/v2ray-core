@@ -19,7 +19,16 @@ func ruleMatchesTunInbound(raw json.RawMessage, tunTag string) bool {
 	}
 	var one string
 	if err := json.Unmarshal(raw, &one); err == nil {
-		return strings.TrimSpace(one) == "" || one == tunTag
+		one = strings.TrimSpace(one)
+		if one == "" {
+			return true
+		}
+		for _, part := range strings.Split(one, ",") {
+			if strings.TrimSpace(part) == tunTag {
+				return true
+			}
+		}
+		return false
 	}
 	var many []string
 	if err := json.Unmarshal(raw, &many); err == nil {

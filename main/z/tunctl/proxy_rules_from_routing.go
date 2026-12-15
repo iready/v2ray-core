@@ -7,10 +7,11 @@ import (
 
 // ProxyRuleSet 从 routing.rules 推导的 tun-in 代理匹配范围。
 type ProxyRuleSet struct {
-	Domains    []string
-	Geosites   []string
-	HasGeosite bool
-	HasGeoIP   bool
+	Domains     []string
+	Geosites    []string
+	HasGeosite  bool
+	HasGeoIP    bool
+	HasCatchAll bool
 }
 
 func deriveProxyRuleSet(raw, tunTag string) ProxyRuleSet {
@@ -36,20 +37,26 @@ func deriveProxyRuleSet(raw, tunTag string) ProxyRuleSet {
 		if !isProxyOutbound(rule.OutboundTag) {
 			continue
 		}
-		for _, token := range collectIPTokens(rule.Domain) {
+		domains := append(collectIPTokens(rule.Domain), collectIPTokens(rule.Domains)...)
+		for _, token := range domains {
 			out.addDomainToken(token, seen)
 		}
-		for _, token := range collectIPTokens(rule.Domains) {
-			out.addDomainToken(token, seen)
-		}
-		for _, token := range collectIPTokens(rule.IP) {
+		ips := collectIPTokens(rule.IP)
+		for _, token := range ips {
 			token = strings.TrimSpace(token)
 			if token == "" {
 				continue
 			}
-			if strings.HasPrefix(strings.ToLower(token), "geoip:") {
+			lower := strings.ToLower(token)
+			if strings.HasPrefix(lower, "geoip:") {
+				out.HasGeoIP = true
+			} else if lower != "198.18.0.0/15" && lower != "198.18.0.0/16" {
 				out.HasGeoIP = true
 			}
+		}
+		// 白名单模式（如 geoip:cn -> direct + tun-in catch-all -> proxy）也是合法的 TUN 代理规则。
+		if len(domains) == 0 && len(ips) == 0 {
+			out.HasCatchAll = true
 		}
 	}
 	return out
@@ -75,7 +82,7 @@ func (p *ProxyRuleSet) addDomainToken(token string, seen map[string]struct{}) {
 }
 
 func (p ProxyRuleSet) empty() bool {
-	return len(p.Domains) == 0 && len(p.Geosites) == 0 && !p.HasGeoIP
+	return len(p.Domains) == 0 && len(p.Geosites) == 0 && !p.HasGeoIP && !p.HasCatchAll
 }
 
 // explicitHostnames 返回可做 DNS 解析的显式主机名（不含 geosite/geoip token）。
