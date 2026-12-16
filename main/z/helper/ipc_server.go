@@ -14,17 +14,21 @@ import (
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 )
 
+const maxHelperDynamicBypassHosts = 2048
+
 type Server struct {
-	mu             sync.Mutex
-	tunFD          int
-	ifName         string
-	routes         []string
-	bypassHosts    []string
-	bypassNetworks []string
-	bypassGateway  string
-	bypassSrc      string
-	dnsSnapshots   []dnsSnapshot
-	dnsForwardIP   string
+	mu                 sync.Mutex
+	tunFD              int
+	ifName             string
+	routes             []string
+	bypassHosts        []string
+	bypassHostSet      map[string]struct{}
+	dynamicBypassHosts map[string]struct{}
+	bypassNetworks     []string
+	bypassGateway      string
+	bypassSrc          string
+	dnsSnapshots       []dnsSnapshot
+	dnsForwardIP       string
 }
 
 func NewServer() *Server { return &Server{} }
@@ -52,7 +56,7 @@ func (s *Server) ListenAndServe(path string) error {
 	_ = os.Chown(path, 0, staffGID)
 	_ = os.Chmod(path, 0o660)
 
-	buf := make([]byte, 512)
+	buf := make([]byte, 8192)
 	oob := make([]byte, 1024)
 	for {
 		n, oobn, _, peer, err := conn.ReadMsgUnix(buf, oob)
@@ -144,9 +148,11 @@ func (s *Server) dispatch(conn *net.UnixConn, peer *net.UnixAddr, line string) {
 		hosts, networks := parseSetupBypassArgs(parts[1:])
 		s.mu.Lock()
 		oldHosts := append([]string(nil), s.bypassHosts...)
+		oldDynamic := mapKeys(s.dynamicBypassHosts)
 		oldNetworks := append([]string(nil), s.bypassNetworks...)
 		s.mu.Unlock()
 		removeDarwinBypassHosts(oldHosts)
+		removeDarwinBypassHosts(oldDynamic)
 		removeDarwinBypassNetworks(oldNetworks)
 		// helper 重启后内存为空，但系统里可能残留旧绕行；添加前先删目标条目。
 		removeDarwinBypassHosts(hosts)
@@ -160,8 +166,16 @@ func (s *Server) dispatch(conn *net.UnixConn, peer *net.UnixAddr, line string) {
 			_ = s.reply(conn, peer, []byte(fmt.Sprintf("ERR %v\n", err)), nil)
 			return
 		}
+		hostSet := make(map[string]struct{}, len(hosts))
+		for _, h := range hosts {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				hostSet[trimmed] = struct{}{}
+			}
+		}
 		s.mu.Lock()
 		s.bypassHosts = append([]string(nil), hosts...)
+		s.bypassHostSet = hostSet
+		s.dynamicBypassHosts = nil
 		s.bypassNetworks = append([]string(nil), networks...)
 		if gw, src, gwErr := darwinDefaultEndpoint(); gwErr == nil {
 			s.bypassGateway = gw
@@ -178,11 +192,16 @@ func (s *Server) dispatch(conn *net.UnixConn, peer *net.UnixAddr, line string) {
 	case "SUSPEND_BYPASS":
 		s.mu.Lock()
 		hosts := append([]string(nil), s.bypassHosts...)
+		dynamicHosts := mapKeys(s.dynamicBypassHosts)
 		networks := append([]string(nil), s.bypassNetworks...)
 		gw := s.bypassGateway
+		s.dynamicBypassHosts = nil
 		s.mu.Unlock()
 		if len(hosts) > 0 {
 			removeDarwinBypassHostsWithGateway(hosts, gw)
+		}
+		if len(dynamicHosts) > 0 {
+			removeDarwinBypassHostsWithGateway(dynamicHosts, gw)
 		}
 		if len(networks) > 0 {
 			removeDarwinBypassNetworksWithGateway(networks, gw)
@@ -198,20 +217,26 @@ func (s *Server) dispatch(conn *net.UnixConn, peer *net.UnixAddr, line string) {
 			return
 		}
 		s.mu.Lock()
-		for _, h := range s.bypassHosts {
-			if h == host {
-				s.mu.Unlock()
-				_ = s.reply(conn, peer, []byte("OK\n"), nil)
-				return
-			}
-		}
+		_, inStatic := s.bypassHostSet[host]
+		_, inDynamic := s.dynamicBypassHosts[host]
 		s.mu.Unlock()
+		if inStatic || inDynamic {
+			_ = s.reply(conn, peer, []byte("OK\n"), nil)
+			return
+		}
 		if err := applyDarwinBypassHosts([]string{host}); err != nil {
 			_ = s.reply(conn, peer, []byte(fmt.Sprintf("ERR %v\n", err)), nil)
 			return
 		}
 		s.mu.Lock()
-		s.bypassHosts = append(s.bypassHosts, host)
+		if _, exists := s.bypassHostSet[host]; !exists {
+			if _, existsDyn := s.dynamicBypassHosts[host]; !existsDyn {
+				if s.dynamicBypassHosts == nil || len(s.dynamicBypassHosts) >= maxHelperDynamicBypassHosts {
+					s.dynamicBypassHosts = make(map[string]struct{}, 64)
+				}
+				s.dynamicBypassHosts[host] = struct{}{}
+			}
+		}
 		s.mu.Unlock()
 		_ = s.reply(conn, peer, []byte("OK\n"), nil)
 	case "SETUP_ROUTES":
@@ -414,6 +439,9 @@ func (s *Server) teardown() {
 	if len(s.bypassHosts) > 0 {
 		removeDarwinBypassHosts(s.bypassHosts)
 	}
+	if len(s.dynamicBypassHosts) > 0 {
+		removeDarwinBypassHosts(mapKeys(s.dynamicBypassHosts))
+	}
 	if len(s.bypassNetworks) > 0 {
 		removeDarwinBypassNetworks(s.bypassNetworks)
 	}
@@ -427,5 +455,18 @@ func (s *Server) teardown() {
 	s.ifName = ""
 	s.routes = nil
 	s.bypassHosts = nil
+	s.bypassHostSet = nil
+	s.dynamicBypassHosts = nil
 	s.bypassNetworks = nil
+}
+
+func mapKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }

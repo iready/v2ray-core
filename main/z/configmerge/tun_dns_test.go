@@ -160,3 +160,94 @@ func lastDNSServer(t *testing.T, raw string) map[string]interface{} {
 	}
 	return last
 }
+
+func TestApplyTunOwnerDNSPolicyWhitelistWiresRemoteDNS(t *testing.T) {
+	orig := lookupDockerInternalDNS
+	lookupDockerInternalDNS = func() string { return "" }
+	t.Cleanup(func() { lookupDockerInternalDNS = orig })
+
+	raw := `{
+		"services": {"tun": {"tag": "tun-in"}},
+		"outbounds": [
+			{"protocol": "trojan", "tag": "proxy_out"},
+			{"protocol": "freedom", "tag": "direct"}
+		],
+		"routing": {
+			"rules": [
+				{"type": "field", "inboundTag": ["tbj_in, tun-in"], "ip": ["geoip:cn"], "outboundTag": "direct"},
+				{"type": "field", "inboundTag": ["tbj_in, tun-in"], "outboundTag": "proxy_out"}
+			]
+		}
+	}`
+	out, err := ApplyTunOwnerDNSPolicy(raw, rvstore.TunProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	dns, _ := doc["dns"].(map[string]interface{})
+	servers, _ := dns["servers"].([]interface{})
+	if len(servers) < 4 {
+		t.Fatalf("unexpected dns.servers count: %d", len(servers))
+	}
+	cn, _ := servers[0].(map[string]interface{})
+	if cn["skipFallback"] != true {
+		t.Fatalf("whitelist mode cn dns must set skipFallback=true: %+v", cn)
+	}
+	last := lastDNSServer(t, out)
+	if asString(last["tag"]) != tunRemoteDNSTag {
+		t.Fatalf("whitelist last dns tag=%q want %s", last["tag"], tunRemoteDNSTag)
+	}
+	if asString(last["address"]) != rvstore.DefaultRemoteResolver {
+		t.Fatalf("whitelist last dns address=%q want %s", last["address"], rvstore.DefaultRemoteResolver)
+	}
+	if last["domains"] != nil {
+		t.Fatalf("whitelist catch-all remote dns must not restrict domains: %v", last["domains"])
+	}
+	routing, _ := doc["routing"].(map[string]interface{})
+	rules, _ := routing["rules"].([]interface{})
+	if !hasInboundOutboundRule(rules, tunRemoteDNSTag, "proxy_out") {
+		t.Fatalf("missing tun-dns-remote -> proxy_out routing rule: %s", out)
+	}
+}
+
+func TestApplyTunOwnerDNSPolicyExplicitRemoteDNSInModeA(t *testing.T) {
+	orig := lookupDockerInternalDNS
+	lookupDockerInternalDNS = func() string { return "" }
+	t.Cleanup(func() { lookupDockerInternalDNS = orig })
+
+	out, err := ApplyTunOwnerDNSPolicy(tunDNSPolicySample, rvstore.TunProfile{RemoteDNS: "1.1.1.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	dns, _ := doc["dns"].(map[string]interface{})
+	servers, _ := dns["servers"].([]interface{})
+	cn, _ := servers[0].(map[string]interface{})
+	if _, has := cn["skipFallback"]; has {
+		t.Fatalf("non-Docker Mode A cn dns must stay fallback-enabled: %+v", cn)
+	}
+	last := lastDNSServer(t, out)
+	if asString(last["tag"]) != tunRemoteDNSTag {
+		t.Fatalf("last dns tag=%q want %s", last["tag"], tunRemoteDNSTag)
+	}
+	if asString(last["address"]) != "tcp://1.1.1.1:53" {
+		t.Fatalf("remote dns address=%q want tcp://1.1.1.1:53", last["address"])
+	}
+	if last["skipFallback"] != true {
+		t.Fatalf("Mode A explicit remote dns must set skipFallback=true: %+v", last)
+	}
+	if last["domains"] == nil {
+		t.Fatalf("Mode A explicit remote dns must scope to fakeDomains: %+v", last)
+	}
+	routing, _ := doc["routing"].(map[string]interface{})
+	rules, _ := routing["rules"].([]interface{})
+	if !hasInboundOutboundRule(rules, tunRemoteDNSTag, "mg_out") {
+		t.Fatalf("missing tun-dns-remote -> mg_out routing rule: %s", out)
+	}
+}

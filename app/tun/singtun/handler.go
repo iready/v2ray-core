@@ -10,6 +10,8 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/v2fly/v2ray-core/v5/app/proxyman"
@@ -158,14 +160,6 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, source M.Socksad
 	defer LiveTCP.Add(-1)
 	defer conn.Close()
 
-	// 仅当路由结果是直连时预置 OS 绕行。不能仅凭「进了 TUN 的真实 IP」就绕行：
-	// 共享 CDN IP 若将被代理，过早写主机路由会让后续代理流量跳过 TUN。
-	if destAddr := destination.Addr; destAddr.IsValid() && !IsFakeDNSAddr(destAddr) {
-		if tag, _ := h.resolveOutboundTag(N.NetworkTCP, source, destination); IsDirectOutboundTag(tag) {
-			prepareOutboundBypass(destAddr)
-		}
-	}
-
 	inboundCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: h.tag})
 	sessionPolicy := h.policyManager.ForLevel(h.userLevel)
 
@@ -199,14 +193,14 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, source M.Socksad
 
 	responseDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-		if err := buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer), buf.CountFunc(func(n int) { down.add(n, time.Now()) }), buf.CountAtomic(&DownloadBytes)); err != nil {
+		if err := buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer), buf.CountFunc(func(n int) { down.addSec(n, coarseNowSec()) }), buf.CountAtomic(&DownloadBytes)); err != nil {
 			return err
 		}
 		return nil
 	}
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-		if err := buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer), buf.CountFunc(func(n int) { up.add(n, time.Now()) }), buf.CountAtomic(&UploadBytes)); err != nil {
+		if err := buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer), buf.CountFunc(func(n int) { up.addSec(n, coarseNowSec()) }), buf.CountAtomic(&UploadBytes)); err != nil {
 			return err
 		}
 		return nil
@@ -220,8 +214,31 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, source M.Socksad
 	return nil
 }
 
+var (
+	coarseClockOnce sync.Once
+	coarseUnixSec   atomic.Int64
+)
+
+func initCoarseClock() {
+	coarseClockOnce.Do(func() {
+		coarseUnixSec.Store(time.Now().Unix())
+		go func() {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for t := range ticker.C {
+				coarseUnixSec.Store(t.Unix())
+			}
+		}()
+	})
+}
+
+func coarseNowSec() int64 {
+	initCoarseClock()
+	return coarseUnixSec.Load()
+}
+
 type rateMeter struct {
-	start     time.Time
+	startSec  int64
 	total     uint64
 	bucketSec int64
 	bucketN   uint64
@@ -229,15 +246,19 @@ type rateMeter struct {
 }
 
 func newRateMeter(start time.Time) *rateMeter {
-	return &rateMeter{start: start, bucketSec: -1}
+	return &rateMeter{startSec: start.Unix(), bucketSec: -1}
 }
 
 func (m *rateMeter) add(n int, now time.Time) {
+	m.addSec(n, now.Unix())
+}
+
+func (m *rateMeter) addSec(n int, nowSec int64) {
 	if n <= 0 {
 		return
 	}
 	m.total += uint64(n)
-	sec := int64(now.Sub(m.start) / time.Second)
+	sec := nowSec - m.startSec
 	if sec < 0 {
 		sec = 0
 	}
@@ -346,13 +367,15 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 	}, idle)
 	defer common.Close(udpServer)
 
+	buffer := singbuf.NewPacket()
+	defer buffer.Release()
 	_ = conn.SetReadDeadline(time.Now().Add(idle))
+	lastDeadlineSec := coarseNowSec()
 	seenPacket := false
 	for {
-		buffer := singbuf.NewPacket()
+		buffer.Reset()
 		remote, err := conn.ReadPacket(buffer)
 		if err != nil {
-			buffer.Release()
 			if errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, os.ErrDeadlineExceeded) {
 				return nil
 			}
@@ -363,7 +386,10 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 			}
 			return err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(idle))
+		if nowSec := coarseNowSec(); nowSec != lastDeadlineSec {
+			lastDeadlineSec = nowSec
+			_ = conn.SetReadDeadline(time.Now().Add(idle))
+		}
 		if !seenPacket {
 			seenPacket = true
 			h.noteQUICDrop(source, remote)
@@ -371,7 +397,6 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 		UploadBytes.Add(uint64(buffer.Len()))
 		payload := buf.NewWithSize(int32(buffer.Len()))
 		_, _ = payload.Write(buffer.Bytes())
-		buffer.Release()
 		dest := socksaddrToUDPDestination(remote)
 		// TUN UDP 量极大，跳过 per-packet access 日志（仍走 routing / DNS hijack）。
 		pktCtx := h.withDNSHijack(inboundCtx, dest)
@@ -407,9 +432,9 @@ func (h *Handler) withDNSHijack(ctx context.Context, dest v2net.Destination) con
 	if dest.Network != v2net.Network_UDP && dest.Network != v2net.Network_TCP {
 		return ctx
 	}
-	// 国内 DNS 上游：不可强制 dns-out，否则 TCP 探测/直连查询被吞成 connection refused。
-	if ip := dest.Address.IP(); len(ip) == 4 || len(ip) == 16 {
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 223 && ip4[1] == 5 && ip4[2] == 5 && ip4[3] == 5 {
+	// 命中绕行计划的地址（用户配置的国内/内网 DNS 等）不强劫进 dns-out，避免回环死锁。
+	if dest.Address.Family().IsIP() {
+		if addr, ok := netip.AddrFromSlice(dest.Address.IP()); ok && h.shouldBypass(addr.Unmap()) {
 			return ctx
 		}
 	}

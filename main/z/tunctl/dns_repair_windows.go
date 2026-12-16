@@ -4,14 +4,29 @@ package tunctl
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/v2fly/v2ray-core/v5/main/z/winutil"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
+
+var (
+	dnsapiDLL              = windows.NewLazySystemDLL("dnsapi.dll")
+	procFlushResolverCache = dnsapiDLL.NewProc("DnsFlushResolverCache")
+)
+
+func flushWindowsDNSCache() {
+	if err := procFlushResolverCache.Find(); err == nil {
+		if r1, _, _ := procFlushResolverCache.Call(); r1 != 0 {
+			return
+		}
+	}
+	_, _ = runHidden("ipconfig", "/flushdns")
+}
 
 const createNoWindow = 0x08000000
 
@@ -43,7 +58,7 @@ func RepairStaleSystemDNS() error {
 			_ = restoreInterfaceDNSDHCP(iface)
 		}
 	}
-	_, _ = runHidden("ipconfig", "/flushdns")
+	flushWindowsDNSCache()
 	return nil
 }
 
@@ -56,7 +71,7 @@ func restoreInterfaceDNSDHCP(iface string) error {
 	if err != nil {
 		return fmt.Errorf("restore dns dhcp %s: %w (%s)", iface, err, strings.TrimSpace(string(out)))
 	}
-	_, _ = runHidden("ipconfig", "/flushdns")
+	flushWindowsDNSCache()
 	return nil
 }
 
@@ -113,28 +128,72 @@ func uniqueStrings(in []string) []string {
 	return out
 }
 
-func powershellExe() string {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
+const (
+	nrptPolicyConfigPath = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`
+	nrptRocketRuleSubkey = "{7B9D2A41-6C5E-4F8B-9D31-524F434B4554}"
+	nrptRocketComment    = "rocket-tun"
+)
+
+func removeWindowsNrptKeys() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptPolicyConfigPath, registry.ENUMERATE_SUB_KEYS|registry.QUERY_VALUE)
+	if err != nil {
+		return false
 	}
-	return filepath.Join(root, `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	defer k.Close()
+
+	names, err := k.ReadSubKeyNames(-1)
+	if err != nil {
+		return false
+	}
+	removed := false
+	for _, sub := range names {
+		sk, err := registry.OpenKey(k, sub, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		comment, _, _ := sk.GetStringValue("Comment")
+		_ = sk.Close()
+		if strings.TrimSpace(comment) == nrptRocketComment || strings.EqualFold(sub, nrptRocketRuleSubkey) {
+			if registry.DeleteKey(k, sub) == nil {
+				removed = true
+			}
+		}
+	}
+	return removed
 }
 
-// ensureWindowsNrpt 让系统解析只走 TUN 的 127.0.0.1。
-// 物理网卡仍挂着路由器 DNS 时，Windows 会并行采用污染结果，TCP 一直超时。
+// ensureWindowsNrpt 直接写注册表 NRPT 规则，让系统解析收口到 TUN 127.0.0.1（不依赖 powershell.exe）。
 func ensureWindowsNrpt() error {
-	script := `$r = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'rocket-tun' }); if ($r.Count -gt 0) { $r | Remove-DnsClientNrptRule -Force }; Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -Comment 'rocket-tun'`
-	out, err := runHidden(powershellExe(), "-NoProfile", "-NonInteractive", "-Command", script)
+	removeWindowsNrptKeys()
+	k, _, err := registry.CreateKey(
+		registry.LOCAL_MACHINE,
+		nrptPolicyConfigPath+`\`+nrptRocketRuleSubkey,
+		registry.SET_VALUE|registry.QUERY_VALUE,
+	)
 	if err != nil {
-		return fmt.Errorf("nrpt: %w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("nrpt registry create: %w", err)
 	}
-	_, _ = runHidden("ipconfig", "/flushdns")
+	defer k.Close()
+
+	for _, writeErr := range []error{
+		k.SetStringValue("Comment", nrptRocketComment),
+		k.SetStringValue("DisplayName", ""),
+		k.SetStringValue("IPSECCARestriction", ""),
+		k.SetStringsValue("Name", []string{"."}),
+		k.SetStringValue("GenericDNSServers", "127.0.0.1"),
+		k.SetDWordValue("ConfigOptions", 0x8),
+		k.SetDWordValue("Version", 0x2),
+	} {
+		if writeErr != nil {
+			return fmt.Errorf("nrpt registry write: %w", writeErr)
+		}
+	}
+	flushWindowsDNSCache()
 	return nil
 }
 
 func clearWindowsNrpt() {
-	script := `$r = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'rocket-tun' }); if ($r.Count -gt 0) { $r | Remove-DnsClientNrptRule -Force }`
-	_, _ = runHidden(powershellExe(), "-NoProfile", "-NonInteractive", "-Command", script)
-	_, _ = runHidden("ipconfig", "/flushdns")
+	if removeWindowsNrptKeys() {
+		flushWindowsDNSCache()
+	}
 }

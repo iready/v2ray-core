@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -35,13 +36,15 @@ func selfExePath() string {
 
 // DiagnoseCheck 单项排查结果。
 type DiagnoseCheck struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	OK      bool   `json:"ok"`
-	Level   string `json:"level"` // ok | warn | fail
-	Detail  string `json:"detail"`
-	Hint    string `json:"hint,omitempty"`
-	Elapsed string `json:"elapsed,omitempty"`
+	ID      string   `json:"id"`
+	Section string   `json:"section,omitempty"`
+	Title   string   `json:"title"`
+	OK      bool     `json:"ok"`
+	Level   string   `json:"level"` // ok | warn | fail
+	Detail  string   `json:"detail"`
+	Details []string `json:"details,omitempty"`
+	Hint    string   `json:"hint,omitempty"`
+	Elapsed string   `json:"elapsed,omitempty"`
 }
 
 // DiagnoseReport 一键排查报告。
@@ -64,128 +67,236 @@ func (h *Handler) PostDiagnose(c *gin.Context) {
 	select {
 	case r := <-ch:
 		c.JSON(http.StatusOK, r.report)
-	case <-time.After(14 * time.Second):
+	case <-time.After(18 * time.Second):
 		c.JSON(http.StatusOK, DiagnoseReport{
 			OK:      false,
-			Summary: "排查整体超时（本机 DNS/出口卡住，网络恢复前探测无法完成）",
-			Verdict: "本机解析或出口卡住，排查自身也被拖死；先关 TUN 或重启 rocket 再测",
+			Summary: "排查超时",
+			Verdict: "本机 DNS 或出口阻塞，18s 内未完成探测",
 			Cause:   "diagnose_timeout",
-			Fix:     "本地后台关 TUN 试国内网；或提权重启 rocket。网络恢复后重跑排查",
+			Fix:     "先关 TUN 试国内网络，或提权重启 rocket 后重测",
 			Checks: []DiagnoseCheck{{
 				ID:      "timeout",
+				Section: "基础",
 				Title:   "排查超时",
 				OK:      false,
 				Level:   "fail",
-				Detail:  "14s 内未完成全部探测（常见于 127.0.0.1 DNS/FakeDNS 堵死）",
-				Hint:    "卡顿时不要等排查；先关 TUN 恢复国内，再开排查",
-				Elapsed: "14s",
+				Detail:  "18s 超时，127.0.0.1 DNS 或出口无响应",
+				Hint:    "先关闭 TUN 恢复网络后重试",
+				Elapsed: "18s",
 			}},
 		})
 	}
 }
 
 func (h *Handler) runDiagnose() DiagnoseReport {
-	checks := make([]DiagnoseCheck, 0, 12)
 	cfg := h.hooks.GetConfig()
 	rs := h.hooks.GetRS()
 	snap := BuildStatus(rs, cfg, h.store.LoadRuntime())
 	if cached, err := h.store.RVStore().LoadConfigCache(); err == nil && cached != nil && cached.Config != nil {
 		snap.TunInConfig = rocket.ConfigHasTUN(rs, cached.Config)
 	}
-	if profile, err := h.store.LoadTunProfile(); err == nil {
-		snap.TunLocalUse = profile.Use
-	}
-
-	checks = append(checks, DiagnoseCheck{
-		ID:     "build",
-		Title:  "客户端标记",
-		OK:     true,
-		Level:  "ok",
-		Detail: ClientBuild + " · " + selfExePath(),
-	})
-	checks = append(checks, h.checkRuntimeSnapshot(snap))
-	checks = append(checks, checkElevated())
-	checks = append(checks, checkWire(snap))
-	checks = append(checks, checkInstances(snap))
-	checks = append(checks, checkTun(snap))
-	checks = append(checks, h.checkBindInterface(snap))
-	checks = append(checks, checkStaleDNS(snap))
-	checks = append(checks, withCheckTimeout("direct_dns", "国内 DNS", cnDNSHint(snap), 4*time.Second, func() DiagnoseCheck {
-		return checkCNDNS(snap)
-	}))
+	profile, _ := h.store.LoadTunProfile()
+	snap.TunLocalUse = profile.Use
+	ownerRaw := tunOwnerRawConfig(rs, snap.TunOwnerKey)
+	tunIPv4, tunPrefix, tunIfName := effectiveTunAddress(snap, ownerRaw)
 	tunOn := snap.TunHijack
 	dnsTarget := diagnoseDNSTarget(tunOn)
+	localDNS := localCNDNSTarget()
+
+	var (
+		osDiag          tunctl.TunDiagSnapshot
+		staleCheck      DiagnoseCheck
+		directDNSCheck  DiagnoseCheck
+		fakeDNSCheck    DiagnoseCheck
+		sysDNSCheck     DiagnoseCheck
+		tunPTRCheck     DiagnoseCheck
+		httpsCNCheck    DiagnoseCheck
+		httpsProxyCheck DiagnoseCheck
+		foreignCheck    DiagnoseCheck
+		wireHostCheck   DiagnoseCheck
+		hasWireHost     bool
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		osDiag = tunctl.CollectTunDiagnostics(tunIPv4, tunPrefix, tunIfName)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		staleCheck = checkStaleDNS(snap)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		directDNSCheck = withCheckTimeout("direct_dns", "国内 DNS", cnDNSHint(snap), 4*time.Second, func() DiagnoseCheck {
+			return checkCNDNS(snap)
+		})
+		directDNSCheck.Section = "DNS"
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fakeDNSCheck = withCheckTimeout("tun_fakedns", "FakeDNS 分流 ("+localDNS+")", "本地 :53 FakeDNS 分流异常", 5*time.Second, func() DiagnoseCheck {
+			return checkTunFakeDNS(tunOn, localDNS)
+		})
+		fakeDNSCheck.Section = "DNS"
+		fakeEnabled := len(fakeDNSCheck.Details) > 0 && strings.Contains(fakeDNSCheck.Details[0], "fake=true")
+		sysDNSCheck = withCheckTimeout("system_dns_hijack", "系统解析 (OS Resolver)", "系统 DNS 未正确接管到 TUN", 4*time.Second, func() DiagnoseCheck {
+			return checkSystemDNSHijack(tunOn, fakeEnabled)
+		})
+		sysDNSCheck.Section = "DNS"
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tunPTRCheck = withCheckTimeout("tun_ptr", "TUN PTR 反查", "PTR 反查超时会拖慢反向解析", 3*time.Second, func() DiagnoseCheck {
+			return checkTunPTR(tunOn, localDNS, tunIPv4)
+		})
+		tunPTRCheck.Section = "DNS"
+	}()
+
 	if tunOn {
-		// TUN 下仅 TCP 建连会被 FakeDNS 假 IP「秒过」，必须拉真实 HTTPS。
-		checks = append(checks, withCheckTimeout("https_cn", "国内 HTTPS (www.baidu.com)", cnHTTPSHint(snap), 6*time.Second, func() DiagnoseCheck {
-			return checkHTTPSGet("https_cn", "国内 HTTPS (www.baidu.com)",
-				"https://www.baidu.com/", "www.baidu.com", dnsTarget, cnHTTPSHint(snap))
-		}))
-		checks = append(checks, withCheckTimeout("https_proxy", "外网 HTTPS (www.google.com)", proxyHTTPSHint(snap), 6*time.Second, func() DiagnoseCheck {
-			return checkHTTPSGet("https_proxy", "外网 HTTPS (www.google.com)",
-				"https://www.google.com/generate_204", "www.google.com", dnsTarget, proxyHTTPSHint(snap))
-		}))
-		if configmerge.TunRoutesForeignIPToProxy(tunOwnerRawConfig(rs, snap.TunOwnerKey)) {
-			checks = append(checks, withCheckTimeout("https_foreign_ip", "外网代理路径 (1.1.1.1:443 TLS)",
-				"此项失败而 Google FakeDNS 仍过：代理出站/绑网卡有问题，或浏览器 DoH 拿到真 IP 后走不通",
-				5*time.Second, func() DiagnoseCheck { return checkForeignIPProxy(snap) }))
-		} else {
-			checks = append(checks, DiagnoseCheck{
-				ID:     "foreign_ip_policy",
-				Title:  "外网裸 IP 策略 (Mode A 黑名单)",
-				OK:     true,
-				Level:  "ok",
-				Detail: "当前 TUN 为纯黑名单模式（无 geoip:!cn 代理规则），未入榜海外裸 IP（如 1.1.1.1:443）按预期走直连，跳过代理探测",
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			httpsCNCheck = withCheckTimeout("https_cn", "国内 HTTPS (www.baidu.com)", cnHTTPSHint(snap), 6*time.Second, func() DiagnoseCheck {
+				return checkHTTPSGet("https_cn", "国内 HTTPS (www.baidu.com)",
+					"https://www.baidu.com/", "www.baidu.com", dnsTarget, cnHTTPSHint(snap))
 			})
-		}
-	} else {
-		checks = append(checks, withCheckTimeout("https_cn", "国内 HTTPS (www.baidu.com:443)", cnHTTPSHint(snap), 5*time.Second, func() DiagnoseCheck {
-			return checkTCP("https_cn", "国内 HTTPS (www.baidu.com:443)", "www.baidu.com:443", dnsTarget, cnHTTPSHint(snap))
-		}))
-		checks = append(checks, withCheckTimeout("https_proxy", "外网 HTTPS (www.google.com:443)", proxyHTTPSHint(snap), 5*time.Second, func() DiagnoseCheck {
-			return checkTCP("https_proxy", "外网 HTTPS (www.google.com:443)", "www.google.com:443", dnsTarget, proxyHTTPSHint(snap))
-		}))
-	}
-
-	if addr := strings.TrimSpace(snap.Addr); addr != "" {
-		host := wire.HostFromURL(addr)
-		if host != "" {
-			port := wire.PortFromURL(addr)
-			if port == "" {
-				port = "443"
-			}
-			// Linux Docker：TUN 改 resolv 后容器名可能短时不可解析；Wire 已通则控制面实测已通。
-			if runtime.GOOS == "linux" && snap.WireConnected {
-				checks = append(checks, DiagnoseCheck{
-					ID:     "wire_host",
-					Title:  "Rocket 控制面 " + host + ":" + port,
-					OK:     true,
-					Level:  "ok",
-					Detail: "Wire 已连接（跳过主机名重解析）",
-				})
-			} else if snap.WireConnected {
-				checks = append(checks, DiagnoseCheck{
-					ID:     "wire_host",
-					Title:  "Rocket 控制面 " + host + ":" + port,
-					OK:     true,
-					Level:  "ok",
-					Detail: "Wire 已连接（跳过重拨，避免卡顿时排查挂死）",
-				})
+			httpsCNCheck.Section = "连通性"
+		}()
+		go func() {
+			defer wg.Done()
+			httpsProxyCheck = withCheckTimeout("https_proxy", "外网 HTTPS (www.google.com)", proxyHTTPSHint(snap), 6*time.Second, func() DiagnoseCheck {
+				return checkHTTPSGet("https_proxy", "外网 HTTPS (www.google.com)",
+					"https://www.google.com/generate_204", "www.google.com", dnsTarget, proxyHTTPSHint(snap))
+			})
+			httpsProxyCheck.Section = "连通性"
+		}()
+		go func() {
+			defer wg.Done()
+			if configmerge.TunRoutesForeignIPToProxy(ownerRaw) {
+				foreignCheck = withCheckTimeout("https_foreign_ip", "外网裸 IP TLS (1.1.1.1:443)",
+					"代理出站、绑网卡或 geoip:!cn 规则异常",
+					5*time.Second, func() DiagnoseCheck { return checkForeignIPProxy(snap) })
 			} else {
-				checks = append(checks, withCheckTimeout("wire_host", "Rocket 控制面 "+host+":"+port,
-					"控制面不通：无法拉配置/重连，检查防火墙或服务端", 5*time.Second, func() DiagnoseCheck {
-						return checkTCP("wire_host", "Rocket 控制面 "+host+":"+port, net.JoinHostPort(host, port), dnsTarget,
-							"控制面不通：无法拉配置/重连，检查防火墙或服务端")
-					}))
+				foreignCheck = DiagnoseCheck{
+					ID:     "foreign_ip_policy",
+					Title:  "外网裸 IP 策略 (Mode A)",
+					OK:     true,
+					Level:  "ok",
+					Detail: "Mode A 黑名单模式（无 geoip:!cn 规则），未入榜裸 IP 走直连，跳过代理探测",
+				}
+			}
+			foreignCheck.Section = "连通性"
+		}()
+	} else {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			httpsCNCheck = withCheckTimeout("https_cn", "国内 HTTPS (www.baidu.com:443)", cnHTTPSHint(snap), 5*time.Second, func() DiagnoseCheck {
+				return checkTCP("https_cn", "国内 HTTPS (www.baidu.com:443)", "www.baidu.com:443", dnsTarget, cnHTTPSHint(snap))
+			})
+			httpsCNCheck.Section = "连通性"
+		}()
+		go func() {
+			defer wg.Done()
+			httpsProxyCheck = withCheckTimeout("https_proxy", "外网 HTTPS (www.google.com:443)", proxyHTTPSHint(snap), 5*time.Second, func() DiagnoseCheck {
+				return checkTCP("https_proxy", "外网 HTTPS (www.google.com:443)", "www.google.com:443", dnsTarget, proxyHTTPSHint(snap))
+			})
+			httpsProxyCheck.Section = "连通性"
+		}()
+	}
+
+	if snap.Mode != "local" {
+		if addr := strings.TrimSpace(snap.Addr); addr != "" {
+			host := wire.HostFromURL(addr)
+			if host != "" {
+				port := wire.PortFromURL(addr)
+				if port == "" {
+					port = "443"
+				}
+				hasWireHost = true
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if snap.WireConnected {
+						wireHostCheck = DiagnoseCheck{
+							ID:     "wire_host",
+							Title:  "控制面 " + host + ":" + port,
+							OK:     true,
+							Level:  "ok",
+							Detail: "Wire 已连接",
+						}
+					} else {
+						wireHostCheck = withCheckTimeout("wire_host", "控制面 "+host+":"+port,
+							"控制面不通，检查本机网络或服务端防火墙", 5*time.Second, func() DiagnoseCheck {
+								return checkTCP("wire_host", "控制面 "+host+":"+port, net.JoinHostPort(host, port), dnsTarget,
+									"控制面不通，检查本机网络或服务端防火墙")
+							})
+					}
+					wireHostCheck.Section = "连通性"
+				}()
 			}
 		}
 	}
 
-	// TUN 关闭时外网直连失败属预期，降为 warn，避免误报 FAILED。
+	wg.Wait()
+
+	checks := make([]DiagnoseCheck, 0, 22)
+	checks = append(checks,
+		DiagnoseCheck{
+			ID:      "build",
+			Section: "基础",
+			Title:   "客户端版本",
+			OK:      true,
+			Level:   "ok",
+			Detail:  ClientBuild + " · " + selfExePath(),
+		},
+		h.checkRuntimeSnapshot(snap),
+		checkElevated(),
+		checkWire(snap),
+		checkInstances(snap),
+	)
+	checks = append(checks,
+		checkTun(snap),
+		checkTunConfigAndRules(snap, profile, ownerRaw),
+		checkTunDataplane(snap),
+		h.checkBindInterface(snap),
+	)
+	checks = append(checks,
+		checkTunOSInterfaces(snap, osDiag, tunIPv4, tunPrefix),
+		checkTunOSRoutes(snap, osDiag),
+		checkSystemProxyConflict(osDiag),
+	)
+	checks = append(checks,
+		staleCheck,
+		checkPort53Owner(snap, osDiag),
+		checkOSDNSTakeover(snap, osDiag),
+		directDNSCheck,
+		fakeDNSCheck,
+		sysDNSCheck,
+		tunPTRCheck,
+	)
+	checks = append(checks, httpsCNCheck, httpsProxyCheck)
+	if tunOn {
+		checks = append(checks, foreignCheck)
+	}
+	if hasWireHost {
+		checks = append(checks, wireHostCheck)
+	}
+	checks = append(checks, checkOutboundsAndFaults(snap))
+
 	for i := range checks {
 		if checks[i].ID == "https_proxy" && !checks[i].OK && !tunOn {
 			checks[i].Level = "warn"
-			checks[i].Hint = "TUN 已关，外网直连失败正常；开启 TUN 后再测代理/FakeDNS"
+			checks[i].Hint = "TUN 未开，外网直连失败正常"
+		}
+		if checks[i].Level == "ok" {
+			checks[i].Hint = ""
 		}
 	}
 
@@ -220,39 +331,47 @@ func checkElevated() DiagnoseCheck {
 	if runtime.GOOS != "windows" {
 		return DiagnoseCheck{
 			ID:      "elevated",
+			Section: "基础",
 			Title:   "管理员权限",
 			OK:      true,
 			Level:   "ok",
-			Detail:  "非 Windows，无需 UAC 提权检查",
+			Detail:  "非 Windows 跳过",
 			Elapsed: time.Since(start).Round(time.Millisecond).String(),
 		}
 	}
 	ok := tunctl.IsElevated()
 	ch := DiagnoseCheck{
 		ID:      "elevated",
+		Section: "基础",
 		Title:   "管理员权限",
 		OK:      ok,
 		Elapsed: time.Since(start).Round(time.Millisecond).String(),
 	}
 	if ok {
 		ch.Level = "ok"
-		ch.Detail = "已提权，可改路由/DNS/创建 TUN"
+		ch.Detail = "已提权"
 	} else {
 		ch.Level = "fail"
-		ch.Detail = "未以管理员运行"
-		ch.Hint = "打开后台「运行状态 → 权限与自启」：开启提权自启，再点「立即提权重启」"
+		ch.Detail = "未提权"
+		ch.Hint = "在状态页开启提权自启并提权重启"
 	}
 	return ch
 }
 
 func checkWire(snap StatusSnapshot) DiagnoseCheck {
 	start := time.Now()
-	ch := DiagnoseCheck{ID: "wire", Title: "Rocket 控制面连接", Elapsed: time.Since(start).Round(time.Millisecond).String()}
+	ch := DiagnoseCheck{ID: "wire", Section: "基础", Title: "控制面连接", Elapsed: time.Since(start).Round(time.Millisecond).String()}
+	if snap.Mode == "local" {
+		ch.OK = true
+		ch.Level = "ok"
+		ch.Detail = "本地模式"
+		return ch
+	}
 	if !snap.AgentReady {
 		ch.OK = false
 		ch.Level = "warn"
 		ch.Detail = "Agent 未就绪"
-		ch.Hint = "先在「设置」填好地址与 token"
+		ch.Hint = "在运行配置填写地址与 token"
 		return ch
 	}
 	if snap.WireConnected {
@@ -270,32 +389,33 @@ func checkWire(snap StatusSnapshot) DiagnoseCheck {
 	if snap.LastError != "" {
 		ch.Detail += "：" + snap.LastError
 	}
-	ch.Hint = "点「立即重连」；若长期失败检查网络与 token"
+	ch.Hint = "点「立即重连」，或检查网络与 token"
 	return ch
 }
 
 func checkInstances(snap StatusSnapshot) DiagnoseCheck {
 	ch := DiagnoseCheck{
-		ID:     "instances",
-		Title:  "v2ray 实例",
-		Detail: fmt.Sprintf("健康 %d / 总数 %d", snap.HealthyCount, snap.ServerCount),
+		ID:      "instances",
+		Section: "基础",
+		Title:   "v2ray 实例",
+		Detail:  fmt.Sprintf("健康 %d / 总数 %d", snap.HealthyCount, snap.ServerCount),
 	}
 	if snap.ServerCount == 0 {
 		ch.OK = false
 		ch.Level = "fail"
-		ch.Hint = "配置未下发或启动失败，看状态页最近错误"
+		ch.Hint = "未加载到配置，检查状态页错误信息"
 		return ch
 	}
 	if snap.HealthyCount == 0 {
 		ch.OK = false
 		ch.Level = "fail"
-		ch.Hint = "实例全挂：端口占用、配置错误或 TUN 降级后未恢复"
+		ch.Hint = "全部实例未运行，检查端口占用或配置错误"
 		return ch
 	}
 	if snap.HealthyCount < snap.ServerCount {
 		ch.OK = true
 		ch.Level = "warn"
-		ch.Hint = "部分实例失败；若含 TUN 拥有者，外网可能异常"
+		ch.Hint = "部分实例启动失败，查看状态页错误"
 		return ch
 	}
 	ch.OK = true
@@ -304,18 +424,18 @@ func checkInstances(snap StatusSnapshot) DiagnoseCheck {
 }
 
 func checkTun(snap StatusSnapshot) DiagnoseCheck {
-	ch := DiagnoseCheck{ID: "tun", Title: "TUN 状态"}
+	ch := DiagnoseCheck{ID: "tun", Section: "TUN", Title: "TUN 状态"}
 	if !snap.TunLocalUse {
 		ch.OK = true
 		ch.Level = "ok"
-		ch.Detail = "本地已关闭 TUN（仅代理端口模式）"
+		ch.Detail = "未启用"
 		return ch
 	}
 	if snap.TunActive && snap.TunEnabled {
 		if snap.TunHijack {
 			ch.OK = true
 			ch.Level = "ok"
-			ch.Detail = "TUN 正在劫持默认路由"
+			ch.Detail = "运行中"
 			if snap.TunIfName != "" {
 				ch.Detail += "（" + snap.TunIfName + "）"
 			}
@@ -323,11 +443,9 @@ func checkTun(snap StatusSnapshot) DiagnoseCheck {
 		}
 		ch.OK = true
 		ch.Level = "warn"
-		ch.Detail = "TUN 网卡在跑，默认路由已卸下"
+		ch.Detail = "网卡已起，路由已暂停"
 		if zh := tunctl.HijackPausedZH(snap.TunHijackPaused); zh != "" {
 			ch.Detail += "：" + zh
-		} else {
-			ch.Detail += "（暂直出）"
 		}
 		return ch
 	}
@@ -336,20 +454,18 @@ func checkTun(snap StatusSnapshot) DiagnoseCheck {
 	if snap.TunDegraded != "" {
 		ch.Detail = snap.TunDegraded
 	} else {
-		ch.Detail = "本地已开 TUN 但未生效"
+		ch.Detail = "已启用但未生效"
 	}
-	ch.Hint = "常见：tun0 残留、端口占用；可关开 TUN 或重启"
+	ch.Hint = "检查权限、端口占用或虚拟网卡残留，尝试重开 TUN"
 	if runtime.GOOS == "darwin" {
-		ch.Hint = "常见：未装 Helper、utun 残留；后台 TUN 页安装 Helper 后重试"
-	} else if runtime.GOOS == "windows" {
-		ch.Hint = "常见：未提权、tun0 残留、端口占用；可关开 TUN 或以管理员运行"
+		ch.Hint = "检查 Helper 安装与 utun 残留后重开 TUN"
 	}
 	return ch
 }
 
 func (h *Handler) checkBindInterface(snap StatusSnapshot) DiagnoseCheck {
 	start := time.Now()
-	ch := DiagnoseCheck{ID: "bind_iface", Title: "出站绑网卡", Elapsed: time.Since(start).Round(time.Millisecond).String()}
+	ch := DiagnoseCheck{ID: "bind_iface", Section: "TUN", Title: "出站绑网卡", Elapsed: time.Since(start).Round(time.Millisecond).String()}
 	profile, _ := h.store.LoadTunProfile()
 	candidates := tunctl.ListBindInterfaceCandidates()
 	effective := snap.TunBindIface
@@ -364,13 +480,13 @@ func (h *Handler) checkBindInterface(snap StatusSnapshot) DiagnoseCheck {
 	if len(candidates) == 0 {
 		ch.OK = false
 		ch.Level = "fail"
-		ch.Hint = "没有可用物理网卡，TUN 准备会重试卡住"
+		ch.Hint = "未检测到可用物理网卡"
 		return ch
 	}
 	if effective == "" {
 		ch.OK = true
 		ch.Level = "ok"
-		ch.Detail = "自动探测；候选 " + strings.Join(candidates, ", ")
+		ch.Detail = "自动（候选 " + strings.Join(candidates, ", ") + "）"
 		return ch
 	}
 	if tunctl.BindInterfaceKnown(effective) {
@@ -380,8 +496,8 @@ func (h *Handler) checkBindInterface(snap StatusSnapshot) DiagnoseCheck {
 	}
 	ch.OK = false
 	ch.Level = "fail"
-	ch.Detail = fmt.Sprintf("配置网卡 %q 不在本机候选中：%v", effective, candidates)
-	ch.Hint = "到「TUN」页清空绑网卡或改选本机真实网卡名（别机拷来的「以太网」常不对）"
+	ch.Detail = fmt.Sprintf("绑网卡 %q 不在本机候选中：%v", effective, candidates)
+	ch.Hint = "在 TUN 页清空绑网卡或改选本机网卡"
 	return ch
 }
 
@@ -390,33 +506,39 @@ func checkStaleDNS(snap StatusSnapshot) DiagnoseCheck {
 	stale := tunctl.StaleLoopbackDNSInterfaces()
 	ch := DiagnoseCheck{
 		ID:      "stale_dns",
+		Section: "DNS",
 		Title:   "系统 DNS 残留",
 		Elapsed: time.Since(start).Round(time.Millisecond).String(),
 	}
-	// 正在劫持时适配器 DNS 由 sing-tun 管理；物理网卡不应再被钉 127.0.0.1。
 	if snap.TunHijack {
+		if runtime.GOOS == "darwin" {
+			ch.OK = true
+			ch.Level = "ok"
+			ch.Detail = "Helper 接管中"
+			return ch
+		}
 		if len(stale) == 0 {
 			ch.OK = true
 			ch.Level = "ok"
-			ch.Detail = "TUN 运行中；物理网卡无异常 DNS 钉死"
+			ch.Detail = "物理网卡无 127.0.0.1 残留"
 			return ch
 		}
 		ch.OK = false
 		ch.Level = "warn"
-		ch.Detail = "TUN 已开，但物理网卡仍钉 127.0.0.1（旧版本残留）：" + strings.Join(stale, ", ")
-		ch.Hint = "关 TUN 后重启 rocket 会自动恢复 DHCP；或手动把网卡 DNS 改回自动获取"
+		ch.Detail = "物理网卡仍固定 127.0.0.1：" + strings.Join(stale, ", ")
+		ch.Hint = "关闭 TUN 后重启，或将物理网卡 DNS 改回自动"
 		return ch
 	}
 	if len(stale) == 0 {
 		ch.OK = true
 		ch.Level = "ok"
-		ch.Detail = "未发现 DNS 仅指向 127.0.0.1 的网卡"
+		ch.Detail = "无残留"
 		return ch
 	}
 	ch.OK = false
 	ch.Level = "fail"
-	ch.Detail = "以下网卡 DNS 残留本机回环：" + strings.Join(stale, ", ")
-	ch.Hint = "以管理员重启 rocket，或手动把网卡 DNS 改回自动获取"
+	ch.Detail = "DNS 残留 127.0.0.1：" + strings.Join(stale, ", ")
+	ch.Hint = "提权重启，或将网卡 DNS 改回自动"
 	return ch
 }
 
@@ -470,7 +592,7 @@ func diagnoseDNSTarget(tunOn bool) string {
 	if tunOn {
 		return localCNDNSTarget()
 	}
-	return "223.5.5.5:53"
+	return tunctl.PrimaryPhysicalDNS()
 }
 
 func withCheckTimeout(id, title, hint string, d time.Duration, fn func() DiagnoseCheck) DiagnoseCheck {
@@ -493,7 +615,7 @@ func withCheckTimeout(id, title, hint string, d time.Duration, fn func() Diagnos
 			Title:   title,
 			OK:      false,
 			Level:   "fail",
-			Detail:  fmt.Sprintf("探测超时 %s（本机 DNS/出口卡住时常见）", d.Round(time.Millisecond)),
+			Detail:  fmt.Sprintf("探测超时 %s", d.Round(time.Millisecond)),
 			Hint:    hint,
 			Elapsed: d.Round(time.Millisecond).String(),
 		}
@@ -663,16 +785,17 @@ func localCNDNSTarget() string {
 	}
 }
 
-// checkCNDNS TUN 开启时测本机 DNS（平台 DNS 劫持→国内解析）；关闭时仍测到 223.5.5.5 的 TCP。
+// checkCNDNS TUN 开启时测本机 DNS（平台 DNS 劫持→国内解析）；关闭时测配置的物理直连 DNS。
 func checkCNDNS(snap StatusSnapshot) DiagnoseCheck {
 	start := time.Now()
 	tunOn := snap.TunHijack
 	if tunOn {
 		target := localCNDNSTarget()
 		ch := DiagnoseCheck{
-			ID:    "direct_dns",
-			Title: "国内 DNS (via " + target + ")",
-			Hint:  cnDNSHint(snap),
+			ID:      "direct_dns",
+			Section: "DNS",
+			Title:   "国内 DNS (" + target + ")",
+			Hint:    cnDNSHint(snap),
 		}
 		ips, _, err := resolveHostIPsPrefer("www.baidu.com", target, 2*time.Second)
 		ch.Elapsed = time.Since(start).Round(time.Millisecond).String()
@@ -687,35 +810,29 @@ func checkCNDNS(snap StatusSnapshot) DiagnoseCheck {
 		ch.Detail = fmt.Sprintf("解析 www.baidu.com → %v", ips)
 		return ch
 	}
-	return checkTCP("direct_dns", "直连 DNS (223.5.5.5:53)", "223.5.5.5:53", "223.5.5.5:53", cnDNSHint(snap))
+	physDNS := tunctl.PrimaryPhysicalDNS()
+	return checkTCP("direct_dns", "直连 DNS ("+physDNS+")", physDNS, physDNS, cnDNSHint(snap))
 }
 
 func cnDNSHint(snap StatusSnapshot) string {
 	if snap.TunHijack {
-		switch runtime.GOOS {
-		case "darwin":
-			return "开 TUN 仍失败：本机 :53 dokodemo/国内 https+local DNS 未通；可关开 TUN 或重启"
-		case "linux":
-			return "开 TUN 仍失败：resolv.conf 未指 127.0.0.1 或本机 :53 dokodemo/国内 tcp+local 未通；可关开 TUN 或重启"
-		default:
-			return "开 TUN 仍失败：本机 dokodemo/国内 tcp+local DNS 未通；可关开 TUN 或重启"
-		}
+		return "本机 :53 或国内 DNS 上游未通，尝试重开 TUN 或重启"
 	}
-	return "失败时常见于 DNS 残留、未提权、或本机网络拦 223.5.5.5"
+	return "无法连接物理 DNS " + tunctl.PrimaryPhysicalDNS()
 }
 
 func cnHTTPSHint(snap StatusSnapshot) string {
 	if snap.TunHijack {
-		return "开 TUN 国内不通、外网通：多为 FakeDNS 下 geosite:cn 真解析挂了"
+		return "检查 geosite:cn 规则与国内 DNS 解析"
 	}
-	return "国内站不通：检查本机网络/DNS/防火墙"
+	return "检查本机网络与 DNS"
 }
 
 func proxyHTTPSHint(snap StatusSnapshot) string {
 	if snap.TunHijack {
-		return "须能真实打开页面；仅 TCP 秒过不算。失败查代理节点/出站绑网卡/FakeDNS"
+		return "检查代理节点、出站绑网卡与 FakeDNS"
 	}
-	return "TUN 已关时外网直连失败通常正常；开 TUN 后再测"
+	return "TUN 未开"
 }
 
 func (h *Handler) checkRuntimeSnapshot(snap StatusSnapshot) DiagnoseCheck {
@@ -735,11 +852,12 @@ func (h *Handler) checkRuntimeSnapshot(snap StatusSnapshot) DiagnoseCheck {
 		parts = append(parts, fmt.Sprintf("err[%s]=%s", srv.Key, truncateDiag(srv.LastError, 120)))
 	}
 	return DiagnoseCheck{
-		ID:     "snapshot",
-		Title:  "运行快照",
-		OK:     true,
-		Level:  "ok",
-		Detail: strings.Join(parts, " · "),
+		ID:      "snapshot",
+		Section: "基础",
+		Title:   "运行快照",
+		OK:      true,
+		Level:   "ok",
+		Detail:  strings.Join(parts, " · "),
 	}
 }
 
@@ -763,32 +881,63 @@ func checkLevel(byID map[string]DiagnoseCheck, id string) string {
 	return ""
 }
 
-// synthesizeVerdict 根据检查组合给出可远程解读的根因；贴日志即可定位，不必反复上机。
 func synthesizeVerdict(tunOn bool, byID map[string]DiagnoseCheck) (verdict, cause, fix string) {
 	if !tunOn {
-		return "TUN 未开：当前测的是直连，解释不了「开 TUN 上不了外网」",
+		return "TUN 未开启，当前仅测试直连",
 			"tun_off",
-			"开启 TUN 后再点一键排查，把整段日志发回"
+			"开启 TUN 后重新排查"
 	}
 	if checkLevel(byID, "elevated") == "fail" {
-		return "未提权：Windows 下 TUN/路由/DNS 改不动或半生效",
+		return "未以管理员运行，无法修改路由与 DNS",
 			"not_elevated",
-			"后台「权限与自启」→ 提权重启；确认排查里「管理员权限」为通过"
+			"在状态页开启提权自启并提权重启"
 	}
 	if checkLevel(byID, "bind_iface") == "fail" {
-		return "出站绑网卡名在本机不存在（常见于别机配置拷过来）",
+		return "配置的绑网卡在本机不存在",
 			"bad_bind",
-			"TUN 页清空绑网卡或改成本机真实网卡名后重开 TUN"
+			"在 TUN 页清空绑网卡或选择本机网卡后重开 TUN"
 	}
 	if checkLevel(byID, "tun") == "fail" {
-		return "本地要开 TUN 但未真正生效（残留/降级/Helper）",
+		return "TUN 未正常启动",
 			"tun_inactive",
-			"看「TUN 状态」明细；关开 TUN 或重启；Mac 先装 Helper"
+			"查看「TUN 状态」明细，重开 TUN 或安装 Helper"
+	}
+	if checkLevel(byID, "tun_config_rules") == "fail" {
+		return "TUN 代理规则为空",
+			"tun_proxy_rules_empty",
+			"检查 routing.rules 是否配置了指向代理出站的规则"
+	}
+	if checkLevel(byID, "tun_os_ifaces") == "fail" {
+		ch := byID["tun_os_ifaces"]
+		if strings.Contains(ch.Detail, "网段冲突") {
+			return "本机网段与 TUN 地址重叠",
+				"tun_subnet_conflict",
+				"在 TUN 页将本机 TUN IPv4 改为不冲突的 CGNAT 地址段"
+		}
+		return "系统未找到活跃 TUN 网卡",
+			"tun_inactive",
+			"检查「网卡与网段冲突」明细，重开 TUN 或提权重启"
+	}
+	if checkLevel(byID, "os_routes") == "fail" {
+		return "缺少 198.18.0.0/15 FakeDNS 路由",
+			"tun_fakedns_route_missing",
+			"重开 TUN 或提权重启"
+	}
+	if checkLevel(byID, "os_dns_takeover") == "fail" {
+		return "系统 DNS 未接管",
+			"os_dns_not_taken_over",
+			"提权重启或重开 TUN，检查 NRPT/系统 DNS 权限"
+	}
+	if checkLevel(byID, "dns_port53") == "fail" {
+		ch := byID["dns_port53"]
+		return "本机 53 端口被其它进程占用：" + ch.Detail,
+			"dns_port53_occupied",
+			"关闭占用 53 端口的程序（如 Clash/AdGuard/ICS/Docker）后重开 TUN"
 	}
 	if checkLevel(byID, "instances") == "fail" {
-		return "v2ray 实例未健康运行，代理链路不存在",
+		return "v2ray 实例未启动",
 			"instance_down",
-			"看状态页实例 LastError；修好配置/端口后再测"
+			"查看状态页实例错误并修正配置或端口冲突"
 	}
 
 	cnDNS := checkOK(byID, "direct_dns")
@@ -796,39 +945,49 @@ func synthesizeVerdict(tunOn bool, byID map[string]DiagnoseCheck) (verdict, caus
 	proxyHTTP := checkOK(byID, "https_proxy")
 	foreignIP := checkOK(byID, "https_foreign_ip")
 	_, hasForeign := byID["https_foreign_ip"]
+	sysDNSHijackFail := checkLevel(byID, "system_dns_hijack") == "fail"
 
 	switch {
 	case !cnDNS && proxyHTTP:
-		return "国内 DNS 上游挂了：外网靠 FakeDNS 假 IP，国内站/真域名解析失败",
+		return "国内 DNS 解析失败，外网靠 FakeDNS 连通",
 			"cn_dns_upstream",
-			"确认国内 DNS 上游（Darwin 默认 https+local、Linux/Windows 默认 tcp+local）；关开 TUN；看客户端标记是否最新"
+			"检查国内 DNS 上游配置并重开 TUN"
 	case !cnHTTP && !proxyHTTP:
-		return "国内外 HTTPS 都挂：TUN 总出口或本机 DNS 全挂",
+		return "国内外 HTTPS 均失败",
 			"tun_total",
-			"看运行快照 degraded/实例错误；关开 TUN 或重启"
+			"检查实例状态与物理网络，重开 TUN 或重启"
 	case !cnHTTP && proxyHTTP && (!hasForeign || foreignIP):
-		return "国内 HTTPS 挂、外网通：geosite:cn 真解析/直连侧异常（FakeDNS 分流）",
+		return "国内 HTTPS 失败、外网正常",
 			"cn_https_path",
-			"查 geosite:cn 规则与国内 DNS；与「国内 DNS」项对照"
+			"检查 geosite:cn 规则与国内 DNS"
 	case !proxyHTTP && hasForeign && foreignIP:
-		return "海外真 IP→代理通，但 Google 域名 HTTPS 失败：FakeDNS/嗅探/域名路由问题",
+		return "海外裸 IP 代理正常，域名 HTTPS 失败",
 			"fakedns_or_domain",
-			"查 FakeDNS、sniffing、域名 routing；浏览器勿开「安全 DNS/DoH」对照"
+			"检查 FakeDNS、sniffing 与域名路由规则"
 	case proxyHTTP && hasForeign && !foreignIP:
-		return "域名/FakeDNS 路径看似通，海外真 IP TLS 失败：代理出站或绑网卡出口有问题（浏览器 DoH 也易中招）",
+		return "FakeDNS 域名正常，海外裸 IP TLS 失败",
 			"proxy_ip_path",
-			"查代理节点、geoip:!cn→出站、绑网卡；Chrome 关掉安全 DNS 再试网页"
+			"检查代理出站、geoip:!cn 规则与绑网卡"
 	case !proxyHTTP:
-		return "外网域名与海外 IP 都失败：代理整条链不通（节点/出站/路由）",
+		return "外网代理链路不通",
 			"proxy_dead",
-			"查 TUN 拥有者出站、节点是否可用、routing 默认是否进代理"
+			"检查代理节点连通性、出站配置与默认路由"
+	case sysDNSHijackFail:
+		return "本地 :53 FakeDNS 正常，但系统解析未命中",
+			"system_dns_not_hijacked",
+			"检查 NRPT 规则、物理网卡 IPv6 DNS 并清理 DNS 缓存"
 	case cnHTTP && proxyHTTP && (!hasForeign || foreignIP):
-		return "本机代理自检已通过。若浏览器仍上不了外网：多半浏览器 DoH/扩展/杀软另走路径",
+		if checkLevel(byID, "sys_proxy") == "warn" {
+			return "TUN 链路正常，但存在活动系统代理或环境变量代理",
+				"system_proxy_conflict",
+				"关闭系统代理或清除 HTTP_PROXY 等环境变量"
+		}
+		return "本机 TUN 链路自检通过",
 			"browser_side",
-			"关 Chrome「使用安全 DNS」；换 Edge/无痕；临时关杀软；把本日志发回即可确认"
+			"如浏览器仍不通，检查浏览器 DoH、扩展或安全软件"
 	default:
-		return "已收集运行快照与探测项，对照 FAIL/WARN 明细即可定责",
+		return "存在异常检查项，请查看上方 FAIL/WARN 明细",
 			"mixed",
-			"把完整排查日志复制发回（含「根因」与「运行快照」行）"
+			"对照 FAIL/WARN 条目处理"
 	}
 }

@@ -112,8 +112,13 @@ func (x *RS) tryRecoverTUN(ctx context.Context) error {
 		return nil
 	}
 	if !tunctl.HasValidProxyListRoutes(owner.RawJSON) {
-		return fmt.Errorf("proxy_list empty")
+		if x.lastEmptyProxyListRaw != owner.RawJSON {
+			x.lastEmptyProxyListRaw = owner.RawJSON
+			log.Printf("phase=tun_recovery owner=%q version=%d skipped: proxy_list empty", ownerKey, x.latestConfig.Version)
+		}
+		return nil
 	}
+	x.lastEmptyProxyListRaw = ""
 	defer x.stateChanged()
 	at := time.Now()
 	log.Printf("phase=tun_recovery owner=%q version=%d result=begin", ownerKey, x.latestConfig.Version)

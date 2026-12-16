@@ -20,10 +20,6 @@ import {
   type TunProfile,
 } from '@/api/client'
 
-// 须与后端 singtun.DefaultTunIPv4 保持一致（CGNAT 100.64/10 内，避开办公室 172.19.x）。
-const DEFAULT_TUN_IPV4 = '100.127.0.1'
-const DEFAULT_TUN_PREFIX = 30
-
 function boolDefault(v: boolean | undefined, def: boolean): boolean {
   return v === undefined ? def : v
 }
@@ -52,20 +48,26 @@ function parseIPv4Octets(ip: string): number[] | null {
   return octets
 }
 
-function readTunIPv4(services: Record<string, unknown> | undefined): string {
+function readTunIPv4(services: Record<string, unknown> | undefined, defaultIPv4 = ''): string {
   const ips = services?.ips
-  if (!Array.isArray(ips) || ips.length === 0) return DEFAULT_TUN_IPV4
+  if (!Array.isArray(ips) || ips.length === 0) return defaultIPv4
   const first = ips[0] as { ip?: number[] } | undefined
-  if (!first?.ip || first.ip.length !== 4) return DEFAULT_TUN_IPV4
+  if (!first?.ip || first.ip.length !== 4) return defaultIPv4
   return first.ip.join('.')
 }
 
-function readTunPrefix(services: Record<string, unknown> | undefined): number {
+function readTunPrefix(
+  services: Record<string, unknown> | undefined,
+  defaultPrefix?: number,
+): string {
   const ips = services?.ips
-  if (!Array.isArray(ips) || ips.length === 0) return DEFAULT_TUN_PREFIX
+  if (!Array.isArray(ips) || ips.length === 0) {
+    return defaultPrefix != null ? String(defaultPrefix) : ''
+  }
   const first = ips[0] as { prefix?: number } | undefined
   const p = first?.prefix
-  return typeof p === 'number' && p > 0 && p <= 32 ? p : DEFAULT_TUN_PREFIX
+  if (typeof p === 'number' && p > 0 && p <= 32) return String(p)
+  return defaultPrefix != null ? String(defaultPrefix) : ''
 }
 
 function withTunIPv4(
@@ -83,8 +85,8 @@ function applyProfileToForm(
   setTunIPv4: (v: string) => void,
   setTunPrefix: (v: string) => void,
 ): void {
-  setTunIPv4(readTunIPv4(p.services))
-  setTunPrefix(String(readTunPrefix(p.services)))
+  setTunIPv4(readTunIPv4(p.services, p.default_tun_ipv4 ?? ''))
+  setTunPrefix(readTunPrefix(p.services, p.default_tun_prefix))
 }
 
 type CheckRowProps = {
@@ -114,8 +116,8 @@ function CheckRow({ checked, label, hint, onChange }: CheckRowProps) {
 export default function TunPage() {
   const [profile, setProfile] = useState<TunProfile | null>(null)
   const [runtime, setRuntime] = useState<StatusSnapshot | null>(null)
-  const [tunIPv4, setTunIPv4] = useState(DEFAULT_TUN_IPV4)
-  const [tunPrefix, setTunPrefix] = useState(String(DEFAULT_TUN_PREFIX))
+  const [tunIPv4, setTunIPv4] = useState('')
+  const [tunPrefix, setTunPrefix] = useState('')
   const [extraHostInput, setExtraHostInput] = useState('')
   const [cnDnsInput, setCnDnsInput] = useState('')
   const [rocketAddr, setRocketAddr] = useState<string>()
@@ -366,7 +368,7 @@ export default function TunPage() {
                     id="tun-ipv4"
                     value={tunIPv4}
                     onChange={(e) => setTunIPv4(e.target.value)}
-                    placeholder={DEFAULT_TUN_IPV4}
+                    placeholder={profile.default_tun_ipv4 ?? ''}
                   />
                 </div>
                 <div className="space-y-2">
@@ -382,7 +384,7 @@ export default function TunPage() {
                 </div>
               </div>
               <p className="text-muted-foreground text-xs">
-                默认 {DEFAULT_TUN_IPV4}/{DEFAULT_TUN_PREFIX}，须与用户态栈一致。
+                默认 {profile.default_tun_ipv4 || '—'}/{profile.default_tun_prefix ?? '—'}，须与用户态栈一致。
               </p>
 
               {ownerCandidates.length > 0 ? (

@@ -266,21 +266,25 @@ func readHelperMsg(conn *net.UnixConn) (line string, fd int, err error) {
 	return line, fd, nil
 }
 
+const maxDynamicBypassHosts = 2048
+
 type Manager struct {
-	mu             sync.Mutex
-	client         *HelperClient
-	active         bool
-	routesApplied  bool
-	bypassApplied  bool
-	dnsApplied     bool
-	ifName         string
-	tunFD          int
-	tunDNSAddr     string
-	bypassHosts    []string
-	bypassNetworks []string
-	bypassPlan     BypassPlan
-	routePlan      RoutePlan
-	systemRoutes   []string
+	mu                 sync.Mutex
+	client             *HelperClient
+	active             bool
+	routesApplied      bool
+	bypassApplied      bool
+	dnsApplied         bool
+	ifName             string
+	tunFD              int
+	tunDNSAddr         string
+	bypassHosts        []string
+	bypassHostSet      map[string]struct{}
+	dynamicBypassHosts map[string]struct{}
+	bypassNetworks     []string
+	bypassPlan         BypassPlan
+	routePlan          RoutePlan
+	systemRoutes       []string
 }
 
 var defaultManager = &Manager{client: NewHelperClient()}
@@ -320,6 +324,13 @@ func (m *Manager) SetBypassPlan(plan BypassPlan) {
 	defer m.mu.Unlock()
 	m.bypassPlan = plan
 	m.bypassHosts = append([]string(nil), plan.Hosts...)
+	m.bypassHostSet = make(map[string]struct{}, len(plan.Hosts))
+	for _, h := range plan.Hosts {
+		if trimmed := strings.TrimSpace(h); trimmed != "" {
+			m.bypassHostSet[trimmed] = struct{}{}
+		}
+	}
+	m.dynamicBypassHosts = nil
 	m.bypassNetworks = append([]string(nil), plan.Networks...)
 	ApplyBypassPlatform(plan)
 }
@@ -374,14 +385,18 @@ func (m *Manager) ensureBypassHost(host string) {
 		return
 	}
 	m.mu.Lock()
-	for _, h := range m.bypassHosts {
-		if h == host {
-			m.mu.Unlock()
-			return
-		}
+	if _, ok := m.bypassHostSet[host]; ok {
+		m.mu.Unlock()
+		return
 	}
-	m.bypassHosts = append(m.bypassHosts, host)
-	m.bypassPlan.Hosts = append(m.bypassPlan.Hosts, host)
+	if _, ok := m.dynamicBypassHosts[host]; ok {
+		m.mu.Unlock()
+		return
+	}
+	if m.dynamicBypassHosts == nil || len(m.dynamicBypassHosts) >= maxDynamicBypassHosts {
+		m.dynamicBypassHosts = make(map[string]struct{}, 64)
+	}
+	m.dynamicBypassHosts[host] = struct{}{}
 	needAdd := m.active && m.ifName != "" && m.bypassApplied
 	m.mu.Unlock()
 	// IPC 不持锁，避免出站 dial 堵住 Suspend/ApplyRoutes。
@@ -552,6 +567,7 @@ func (m *Manager) SuspendForExternalVPN() error {
 			first = err
 		} else {
 			m.bypassApplied = false
+			m.dynamicBypassHosts = nil
 		}
 	}
 	if m.dnsApplied {
@@ -622,6 +638,8 @@ func (m *Manager) Disable() error {
 	m.bypassApplied = false
 	m.dnsApplied = false
 	m.bypassHosts = nil
+	m.bypassHostSet = nil
+	m.dynamicBypassHosts = nil
 	m.bypassNetworks = nil
 	m.systemRoutes = nil
 	m.tunDNSAddr = ""

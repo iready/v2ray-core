@@ -40,23 +40,27 @@ func restoreLinuxTunDNS() {
 	_ = os.Remove(resolvBackup)
 }
 
-// ensureLinuxFakeDNSRoute FakeDNS 段必须进 TUN：服务端 proxy_list 常不含 198.18，会落默认路由 eth0。
-func ensureLinuxFakeDNSRoute() error {
-	dev := linuxTunDevice()
+// ensureLinuxFakeDNSRouteForIP FakeDNS 段必须进 TUN：服务端 proxy_list 常不含 198.18，会落默认路由 eth0。
+func ensureLinuxFakeDNSRouteForIP(tunIPv4 string) (string, error) {
+	dev := linuxTunDeviceForIP(tunIPv4)
 	if dev == "" {
-		return nil
+		return "", nil
 	}
-	gw := linuxTunPeerGateway()
+	gw := linuxTunPeerGatewayForIP(tunIPv4)
 	args := []string{"route", "replace", fakeDNSRoute}
 	if gw != "" {
 		args = append(args, "via", gw)
 	}
 	args = append(args, "dev", dev)
-	return exec.Command("ip", args...).Run()
+	return dev, exec.Command("ip", args...).Run()
 }
 
-func linuxTunDevice() string {
-	want := net.ParseIP(singtun.DefaultTunIPv4)
+func linuxTunDeviceForIP(tunIPv4 string) string {
+	tunIPv4 = strings.TrimSpace(tunIPv4)
+	if tunIPv4 == "" {
+		tunIPv4 = singtun.DefaultTunIPv4
+	}
+	want := net.ParseIP(tunIPv4)
 	if want == nil {
 		return ""
 	}
@@ -82,8 +86,12 @@ func linuxTunDevice() string {
 	return ""
 }
 
-func linuxTunPeerGateway() string {
-	ip := net.ParseIP(singtun.DefaultTunIPv4).To4()
+func linuxTunPeerGatewayForIP(tunIPv4 string) string {
+	tunIPv4 = strings.TrimSpace(tunIPv4)
+	if tunIPv4 == "" {
+		tunIPv4 = singtun.DefaultTunIPv4
+	}
+	ip := net.ParseIP(tunIPv4).To4()
 	if ip == nil {
 		return ""
 	}
@@ -97,8 +105,8 @@ func linuxTunPeerGateway() string {
 	return peer.String()
 }
 
-func clearLinuxFakeDNSRoute() {
-	dev := linuxTunDevice()
+func clearLinuxFakeDNSRouteForIP(tunIPv4 string) {
+	dev := linuxTunDeviceForIP(tunIPv4)
 	args := []string{"route", "del", fakeDNSRoute}
 	if dev != "" {
 		args = append(args, "dev", dev)

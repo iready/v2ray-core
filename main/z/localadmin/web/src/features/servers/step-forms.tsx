@@ -3,9 +3,10 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  dnsServerLine,
+  normalizeDnsServer,
+  type DnsServerPatch,
   type StepTone,
-  type V2flyDnsServer,
+  type V2flyDnsServerEntry,
   type V2flyInbound,
   type V2flyOutbound,
   type V2flyRouteRule,
@@ -111,20 +112,21 @@ export function DnsForm({
   item,
   onPatch,
 }: {
-  item: V2flyDnsServer;
-  onPatch: (line: string) => void;
+  item: V2flyDnsServerEntry;
+  onPatch: (patch: DnsServerPatch) => void;
 }) {
-  const domains = Array.isArray(item.domains) ? item.domains.join(",") : "";
+  const normalized = normalizeDnsServer(item);
+  const domains = Array.isArray(normalized.domains)
+    ? normalized.domains.join(",")
+    : "";
   return (
     <div className="space-y-2">
       <Field label="地址">
         <Input
           className="h-8 text-xs"
-          value={String(item.address ?? "")}
+          value={String(normalized.address ?? "")}
           placeholder="223.5.5.5 / https+local://223.5.5.5/dns-query / fakedns"
-          onChange={(e) =>
-            onPatch(domains ? `${e.target.value} | ${domains}` : e.target.value)
-          }
+          onChange={(e) => onPatch({ address: e.target.value })}
         />
       </Field>
       <Field label="域名条件（逗号分隔，留空=默认解析）">
@@ -132,22 +134,14 @@ export function DnsForm({
           className="h-8 text-xs"
           value={domains}
           placeholder="geosite:cn"
-          onChange={(e) =>
-            onPatch(
-              e.target.value.trim()
-                ? `${item.address ?? ""} | ${e.target.value}`
-                : String(item.address ?? ""),
-            )
-          }
+          onChange={(e) => onPatch({ domains: e.target.value })}
         />
       </Field>
       <label className="text-muted-foreground flex items-center gap-2 text-xs">
         <input
           type="checkbox"
-          checked={!!item.skipFallback}
-          onChange={(e) =>
-            onPatch(dnsServerLine({ ...item, skipFallback: e.target.checked }))
-          }
+          checked={!!normalized.skipFallback}
+          onChange={(e) => onPatch({ skipFallback: e.target.checked })}
         />
         仅用于匹配域名，不参与回退
       </label>
@@ -293,6 +287,11 @@ export function OutboundForm({
 }) {
   const protocol = String(item.protocol ?? "").toLowerCase();
   const isLocal = LOCAL_PROTOCOLS.has(protocol);
+  const supportsEndpointForm =
+    protocol === "trojan" ||
+    protocol === "shadowsocks" ||
+    protocol === "vmess" ||
+    protocol === "vless";
   const ep = endpoint(item);
   const stream = (item.streamSettings || {}) as Record<string, unknown>;
   const tls = (stream.tlsSettings || {}) as Record<string, unknown>;
@@ -323,6 +322,10 @@ export function OutboundForm({
       {isLocal ? (
         <p className="text-muted-foreground text-xs">
           本地出站（{protocol}）无需地址与密钥。
+        </p>
+      ) : !supportsEndpointForm ? (
+        <p className="text-muted-foreground text-xs">
+          请在「高级」JSON 中编辑。
         </p>
       ) : (
         <>

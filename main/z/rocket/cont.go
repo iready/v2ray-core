@@ -57,9 +57,10 @@ type RS struct {
 	Servers       map[string]*ServerInstance // key -> 服务器实例映射
 	lifecycleMu   sync.Mutex
 	serversMu     sync.RWMutex
-	stopping      bool             // protected by lifecycleMu
-	latestConfig  *pb.GetConfigRes // protected by lifecycleMu
-	OnStateChange func()
+	stopping              bool             // protected by lifecycleMu
+	latestConfig          *pb.GetConfigRes // protected by lifecycleMu
+	lastEmptyProxyListRaw string           // protected by lifecycleMu
+	OnStateChange         func()
 
 	statusMu       sync.RWMutex
 	wireConnected  bool
@@ -260,6 +261,17 @@ func (x *RS) ToV2Config(c *pb.GetConfigRes) (map[string]*ServerInstance, error) 
 		}
 		isOwner := tunOwnerKey != "" && configItem.Key == tunOwnerKey
 		rawJSON := x.mergeServerJSONForItem(configItem.Config, isOwner)
+		if !isOwner && tunctl.HasTUNService(rawJSON) {
+			stripped, err := configmerge.RemoveTUNService(rawJSON)
+			if err != nil {
+				log.Printf("remove duplicate tun for key %s: %v", configItem.Key, err)
+			} else {
+				rawJSON = stripped
+				if tunOwnerKey != "" {
+					log.Printf("TUN 由实例 %s 独占，跳过 %s 的 services.tun", tunOwnerKey, configItem.Key)
+				}
+			}
+		}
 		loadJSON, stripErr := configmerge.StripRocketTunFieldsForLoad(rawJSON)
 		if stripErr != nil {
 			log.Printf("strip rocket tun fields for key %s: %v", configItem.Key, stripErr)
@@ -271,9 +283,6 @@ func (x *RS) ToV2Config(c *pb.GetConfigRes) (map[string]*ServerInstance, error) 
 				log.Printf("remove duplicate tun for key %s: %v", configItem.Key, err)
 			} else {
 				loadJSON = stripped
-				if tunOwnerKey != "" {
-					log.Printf("TUN 由实例 %s 独占，跳过 %s 的 services.tun", tunOwnerKey, configItem.Key)
-				}
 			}
 		}
 		// 解析V2Ray配置（RawJSON 保留 route_mode 等扩展供 tunctl 使用）
@@ -528,9 +537,17 @@ func (x *RS) startAllServers(servers map[string]*ServerInstance, tokenVersion in
 		}
 	}
 
+	_, tunActive, _ := x.tunRuntimeLocked()
+	bindIface, _ := x.tunBindRuntimeLocked()
+
 	for key, server := range servers {
 		if tunNeeded && key == ownerKey {
 			continue
+		}
+		if tunActive && bindIface != "" {
+			if err := applyOutboundBindToServer(server, bindIface); err != nil {
+				log.Printf("bind outbound interface for %s: %v", key, err)
+			}
 		}
 		err := x.StartServer(server)
 		if err != nil {

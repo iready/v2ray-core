@@ -14,6 +14,36 @@ type ProxyRuleSet struct {
 	HasCatchAll bool
 }
 
+// ProxyRuleSummary 给诊断与 UI 展示的 TUN 代理规则概览。
+type ProxyRuleSummary struct {
+	HasTUNService bool
+	TunTag        string
+	DomainCount   int
+	Geosites      []string
+	HasGeoIP      bool
+	HasCatchAll   bool
+	Valid         bool
+}
+
+// InspectProxyRules 解析 owner 配置里的 TUN 服务与代理分流规则摘要。
+func InspectProxyRules(raw string) ProxyRuleSummary {
+	hasSvc := HasTUNService(raw)
+	if !hasSvc || strings.TrimSpace(raw) == "" {
+		return ProxyRuleSummary{}
+	}
+	params := ParseTUNParams(raw)
+	set := deriveProxyRuleSet(raw, params.Tag)
+	return ProxyRuleSummary{
+		HasTUNService: true,
+		TunTag:        params.Tag,
+		DomainCount:   len(set.Domains),
+		Geosites:      append([]string(nil), set.Geosites...),
+		HasGeoIP:      set.HasGeoIP,
+		HasCatchAll:   set.HasCatchAll,
+		Valid:         !set.empty(),
+	}
+}
+
 func deriveProxyRuleSet(raw, tunTag string) ProxyRuleSet {
 	tunTag = strings.TrimSpace(tunTag)
 	if tunTag == "" {
@@ -54,8 +84,14 @@ func deriveProxyRuleSet(raw, tunTag string) ProxyRuleSet {
 				out.HasGeoIP = true
 			}
 		}
-		// 白名单模式（如 geoip:cn -> direct + tun-in catch-all -> proxy）也是合法的 TUN 代理规则。
-		if len(domains) == 0 && len(ips) == 0 {
+		// 仅当未指定任何过滤条件（domain/ip/port/network/protocol/source/user/attrs）时才视为 catch-all。
+		if len(domains) == 0 && len(ips) == 0 &&
+			!hasRawValue(rule.Port) &&
+			!hasRawValue(rule.Network) &&
+			!hasRawValue(rule.Protocol) &&
+			!hasRawValue(rule.Source) &&
+			!hasRawValue(rule.User) &&
+			!hasRawValue(rule.Attrs) {
 			out.HasCatchAll = true
 		}
 	}

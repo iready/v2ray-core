@@ -1,6 +1,9 @@
 package tunctl
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestDomesticOutageByCounts(t *testing.T) {
 	cases := []struct {
@@ -18,5 +21,22 @@ func TestDomesticOutageByCounts(t *testing.T) {
 		if got := domesticOutageByCounts(tc.ok, tc.n); got != tc.want {
 			t.Fatalf("ok=%d n=%d: got %v want %v", tc.ok, tc.n, got, tc.want)
 		}
+	}
+}
+
+func TestSetPhysicalDNS(t *testing.T) {
+	t.Cleanup(func() { SetPhysicalDNS(nil) })
+
+	SetPhysicalDNS([]string{"119.29.29.29", "dns.alidns.com", "114.114.114.114:5353", "119.29.29.29"})
+	got := physicalDNSServers()
+	want := []string{"119.29.29.29:53", "114.114.114.114:5353"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("physicalDNSServers() = %v, want %v", got, want)
+	}
+
+	SetPhysicalDNS([]string{"dns.alidns.com"})
+	fallback := physicalDNSServers()
+	if len(fallback) == 0 {
+		t.Fatal("expected fallback to default CN resolvers when no valid IP server is set")
 	}
 }

@@ -116,7 +116,7 @@ func ensureTunFinalDirectRule(doc map[string]interface{}, tunTag, directTag stri
 		doc["routing"] = routing
 	}
 	rules, _ := routing["rules"].([]interface{})
-	if hasTunCatchAllDirect(rules, tunTag, directTag) {
+	if hasTunCatchAllDirect(rules, tunTag, directTag) || indexTunCatchAll(rules, tunTag) >= 0 {
 		return
 	}
 	rules = append(rules, map[string]interface{}{
@@ -209,15 +209,37 @@ func indexTunCatchAll(rules []interface{}, tunTag string) int {
 		if !ruleMatchesInbound(rule, tunTag) {
 			continue
 		}
-		if rule["domain"] != nil || rule["domains"] != nil || rule["ip"] != nil {
+		if rule["domain"] != nil || rule["domains"] != nil || rule["ip"] != nil ||
+			rule["protocol"] != nil || rule["source"] != nil || rule["user"] != nil || rule["attrs"] != nil {
 			continue
 		}
-		if asString(rule["port"]) != "" || asString(rule["network"]) != "" {
+		if asString(rule["port"]) != "" || asString(rule["sourcePort"]) != "" || asString(rule["network"]) != "" {
 			continue
 		}
 		return i
 	}
 	return -1
+}
+
+func tunCatchAllProxyTag(doc map[string]interface{}, tunTag string) string {
+	routing, _ := doc["routing"].(map[string]interface{})
+	if routing == nil {
+		return ""
+	}
+	rules, _ := routing["rules"].([]interface{})
+	idx := indexTunCatchAll(rules, tunTag)
+	if idx < 0 {
+		return ""
+	}
+	rule, ok := rules[idx].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	outTag := strings.TrimSpace(asString(rule["outboundTag"]))
+	if isProxyOutboundTag(doc, outTag) {
+		return outTag
+	}
+	return ""
 }
 
 func ruleHasIP(rule map[string]interface{}, want string) bool {
@@ -547,8 +569,10 @@ func ruleMatchesInbound(rule map[string]interface{}, tunTag string) bool {
 			return true
 		}
 		for _, t := range tags {
-			if strings.TrimSpace(asString(t)) == tunTag {
-				return true
+			for _, part := range strings.Split(asString(t), ",") {
+				if strings.TrimSpace(part) == tunTag {
+					return true
+				}
 			}
 		}
 	}

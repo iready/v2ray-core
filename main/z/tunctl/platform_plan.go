@@ -38,6 +38,7 @@ func SetPlatformPlan(plan PlatformPlan) {
 	defaultManager.SetBypassPlan(plan.Bypass)
 	defaultManager.SetRoutePlan(plan.Route)
 	ConfigureExtraBypassDomains(plan.Bypass.TrueResolveDomains)
+	SetPhysicalDNS(plan.Bypass.PhysicalDNS)
 }
 
 // ConfigureSingtunProxyList 按拥有者配置启用 TUN PreMatch（proxy_list）。
@@ -49,11 +50,5 @@ func ConfigureSingtunProxyList(ownerRaw string) {
 	}
 	singtun.SetProxyListMode(enabled)
 	singtun.ClearBypassDecisionCache()
-	if enabled {
-		singtun.SetOutboundBypassPrepare(prepareDirectOutboundBypass)
-		ConfigureChinaDNSBypassHook(true)
-	} else {
-		singtun.SetOutboundBypassPrepare(nil)
-		ConfigureChinaDNSBypassHook(false)
-	}
+	ConfigureChinaDNSBypassHook(enabled)
 }

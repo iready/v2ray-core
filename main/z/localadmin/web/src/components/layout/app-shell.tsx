@@ -57,7 +57,9 @@ export function AppShell() {
           )}
         >
           <nav className="flex min-w-0 items-center gap-1 overflow-x-auto">
-            {navItems.map(({ to, label, icon: Icon, end }) => (
+            {navItems
+              .filter((item) => !(mode === 'local' && item.to === '/servers'))
+              .map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}

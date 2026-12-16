@@ -42,12 +42,15 @@ func SnapshotBindInterface(manual string) (string, error) {
 	if err := singtun.EnsureStandaloneMonitor(); err != nil {
 		return "", fmt.Errorf("start interface monitor: %w", err)
 	}
-	name := singtun.CurrentInterfaceName()
-	if name == "" {
-		return "", fmt.Errorf("no default physical interface detected")
+	if name := singtun.CurrentInterfaceName(); name != "" && !isVirtualBindIfaceName(name) {
+		bindIfaceSnap = name
+		return name, nil
 	}
-	bindIfaceSnap = name
-	return name, nil
+	if candidates := ListBindInterfaceCandidates(); len(candidates) > 0 {
+		bindIfaceSnap = candidates[0]
+		return candidates[0], nil
+	}
+	return "", fmt.Errorf("no default physical interface detected")
 }
 
 // CurrentBindInterface 返回当前生效的出站绑定网卡名。
@@ -121,6 +124,7 @@ func isVirtualBindIfaceName(name string) bool {
 	for _, prefix := range []string{
 		"tun", "utun", "tap", "wg", "ipsec", "tailscale", "zt", "feth",
 		"awdl", "llw", "bridge", "gif", "stf", "ap", "anpi",
+		"vethernet", "docker", "br-", "veth", "virbr", "vmnet", "vbox",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
@@ -128,6 +132,9 @@ func isVirtualBindIfaceName(name string) bool {
 	}
 	for _, sub := range []string{
 		"wintun", "openvpn", "tap-windows", "wireguard", "tailscale", "zerotier",
+		"vethernet", "vmware", "virtualbox", "hyper-v", "wsl", "docker",
+		"npcap", "loopback", "clash", "mihomo", "sing-box", "sangfor",
+		"anyconnect", "globalprotect", "forti", "pulse", "cisco", "virtual",
 	} {
 		if strings.Contains(lower, sub) {
 			return true

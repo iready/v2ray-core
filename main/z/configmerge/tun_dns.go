@@ -18,6 +18,7 @@ const (
 	tunDNSOutboundTag = "dns-out"
 	tunDNSInboundTag  = "tun-dns-in"
 	tunCNDNSTag       = "tun-dns-cn"
+	tunRemoteDNSTag   = "tun-dns-remote"
 	tunDockerDNSTag   = "tun-dns-docker"
 	dockerDNSAddr     = "tcp+local://127.0.0.11:53"
 )
@@ -45,6 +46,18 @@ func ApplyTunOwnerDNSPolicy(raw string, profile rvstore.TunProfile) (string, err
 	ensureTunOwnerDNS(doc, profile)
 	ensureTunDNSInbound(doc)
 	ensureTunDNSForwardRule(doc)
+	catchAllProxyTag := tunCatchAllProxyTag(doc, tunTag)
+	whitelistMode := catchAllProxyTag != ""
+	explicitRemote := strings.TrimSpace(profile.RemoteDNS) != ""
+	if whitelistMode || explicitRemote {
+		proxyTag := catchAllProxyTag
+		if proxyTag == "" {
+			proxyTag = preferTUNProxyOutboundTag(doc)
+		}
+		if proxyTag != "" && !strings.Contains(strings.ToLower(profile.EffectiveRemoteResolver()), "+local://") {
+			ensureTunRemoteDNSProxyRule(doc, proxyTag)
+		}
+	}
 	ensureTunDNSRule(doc, tunTag)
 	ensureTunNTPDirectRule(doc, tunTag)
 	ensureExtraBypassDirectRule(doc, tunTag, extraBypassDomains(profile.ExtraBypassHosts))
@@ -64,6 +77,10 @@ func ensureTunOwnerDNS(doc map[string]interface{}, profile rvstore.TunProfile) {
 	tun, _ := services["tun"].(map[string]interface{})
 	tunTag := tunInboundTag(tun)
 
+	catchAllProxyTag := tunCatchAllProxyTag(doc, tunTag)
+	whitelistMode := catchAllProxyTag != ""
+	explicitRemote := strings.TrimSpace(profile.RemoteDNS) != ""
+
 	cnResolvers := profile.EffectiveCNResolvers()
 	var fakeDomains []string
 	if len(profile.FakeDNSDomains) > 0 {
@@ -78,7 +95,8 @@ func ensureTunOwnerDNS(doc map[string]interface{}, profile rvstore.TunProfile) {
 		fakeDomainList = append(fakeDomainList, d)
 	}
 	// 模式 A：CN/绕行/TUN 直连域名优先由国内 DNS 真解析；代理规则域名进 FakeDNS；
-	// 其余非代理域名：Docker 内置 DNS 存在时交其兜底，否则由国内 DNS 兜底直连。
+	// 其余非代理域名：Docker 内置 DNS 存在时交其兜底，否则由国内 DNS 兜底直连；若显式配置 remote_dns，仅为其匹配域名增配境外解析。
+	// 白名单模式（tun-in catch-all 代理）：CN DNS 加 skipFallback，由 tun-dns-remote 经代理兜底解析未知海外域名。
 	cnDomains := []interface{}{"geosite:cn"}
 	for _, h := range rvstore.DefaultTrueResolveBypassHosts() {
 		cnDomains = append(cnDomains, "full:"+h, "domain:"+h)
@@ -95,13 +113,13 @@ func ensureTunOwnerDNS(doc map[string]interface{}, profile rvstore.TunProfile) {
 		}
 	}
 	dockerDNS := lookupDockerInternalDNS()
-	servers := make([]interface{}, 0, len(cnResolvers)+2)
+	servers := make([]interface{}, 0, len(cnResolvers)+3)
 	for i, addr := range cnResolvers {
 		item := map[string]interface{}{
 			"address": addr,
 			"domains": cnDomains,
 		}
-		if dockerDNS != "" {
+		if dockerDNS != "" || whitelistMode {
 			item["skipFallback"] = true
 		}
 		if i == 0 {
@@ -116,6 +134,20 @@ func ensureTunOwnerDNS(doc map[string]interface{}, profile rvstore.TunProfile) {
 		"domains":      fakeDomainList,
 		"skipFallback": true,
 	})
+	remoteAddr := profile.EffectiveRemoteResolver()
+	if whitelistMode {
+		servers = append(servers, map[string]interface{}{
+			"address": remoteAddr,
+			"tag":     tunRemoteDNSTag,
+		})
+	} else if explicitRemote {
+		servers = append(servers, map[string]interface{}{
+			"address":      remoteAddr,
+			"tag":          tunRemoteDNSTag,
+			"domains":      fakeDomainList,
+			"skipFallback": true,
+		})
+	}
 	if dockerDNS != "" {
 		servers = append(servers, map[string]interface{}{
 			"address": dockerDNS,
@@ -129,6 +161,12 @@ func ensureTunOwnerDNS(doc map[string]interface{}, profile rvstore.TunProfile) {
 }
 
 func preferTUNProxyOutboundTag(doc map[string]interface{}) string {
+	services, _ := doc["services"].(map[string]interface{})
+	if tun, _ := services["tun"].(map[string]interface{}); tun != nil {
+		if tag := tunCatchAllProxyTag(doc, tunInboundTag(tun)); tag != "" {
+			return tag
+		}
+	}
 	// 优先用 geosite:gfw / google 规则上的出站，避免 firstProxy 误选到 reverse 等无关 outbound。
 	routing, _ := doc["routing"].(map[string]interface{})
 	rules, _ := routing["rules"].([]interface{})
@@ -269,47 +307,42 @@ func ensureTunDNSInbound(doc map[string]interface{}) {
 }
 
 func ensureTunDNSForwardRule(doc map[string]interface{}) {
+	ensureInboundOutboundRule(doc, tunDNSInboundTag, tunDNSOutboundTag)
+}
+
+func ensureTunRemoteDNSProxyRule(doc map[string]interface{}, proxyTag string) {
+	ensureInboundOutboundRule(doc, tunRemoteDNSTag, proxyTag)
+}
+
+func ensureInboundOutboundRule(doc map[string]interface{}, inboundTag, outboundTag string) {
 	routing, _ := doc["routing"].(map[string]interface{})
 	if routing == nil {
 		routing = map[string]interface{}{}
 		doc["routing"] = routing
 	}
 	rules, _ := routing["rules"].([]interface{})
-	if hasInboundDNSForwardRule(rules) {
+	if hasInboundOutboundRule(rules, inboundTag, outboundTag) {
 		return
 	}
 	rules = append([]interface{}{map[string]interface{}{
 		"type":        "field",
-		"inboundTag":  []interface{}{tunDNSInboundTag},
-		"outboundTag": tunDNSOutboundTag,
+		"inboundTag":  []interface{}{inboundTag},
+		"outboundTag": outboundTag,
 	}}, rules...)
 	routing["rules"] = rules
 }
 
-func hasInboundDNSForwardRule(rules []interface{}) bool {
+func hasInboundOutboundRule(rules []interface{}, inboundTag, wantOutbound string) bool {
 	for _, item := range rules {
 		rule, ok := item.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		if asString(rule["outboundTag"]) != tunDNSOutboundTag {
+		if asString(rule["outboundTag"]) != wantOutbound {
 			continue
 		}
-		raw, ok := rule["inboundTag"]
-		if !ok {
-			continue
-		}
-		switch tags := raw.(type) {
-		case string:
-			if tags == tunDNSInboundTag {
-				return true
-			}
-		case []interface{}:
-			for _, t := range tags {
-				if asString(t) == tunDNSInboundTag {
-					return true
-				}
-			}
+		if ruleMatchesInbound(rule, inboundTag) && rule["inboundTag"] != nil {
+			return true
 		}
 	}
 	return false
@@ -534,6 +567,8 @@ func tunIPv4FromDoc(tun map[string]interface{}) string {
 			switch v := ipRaw[i].(type) {
 			case float64:
 				octets[i] = int(v)
+			case int:
+				octets[i] = v
 			default:
 				return singtun.DefaultTunIPv4
 			}

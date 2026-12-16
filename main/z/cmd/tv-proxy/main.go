@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,6 +25,8 @@ import (
 )
 
 const tvProxyVersion = "tv-proxy/1.0"
+
+var errManualReconnect = errors.New("manual reconnect requested")
 
 // defaultRocketURL can be stamped at build time via -ldflags "-X main.defaultRocketURL=...";
 // tokens/signatures are never hardcoded and must come from env or flags.
@@ -177,6 +180,11 @@ func (c *controller) startStatusServer(ctx context.Context) {
 		_ = json.NewEncoder(w).Encode(c.snapshot())
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		select {
 		case c.reconnectTrigger <- struct{}{}:
 		default:
@@ -233,10 +241,18 @@ func (c *controller) runSyncLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := c.connectAndServeOnce(ctx)
+		connected, err := c.connectAndServeOnce(ctx)
 		c.setWireConnected(false)
 		if ctx.Err() != nil {
 			return
+		}
+		if connected {
+			attempt = 0
+		}
+		if errors.Is(err, errManualReconnect) {
+			log.Printf("manual reconnect requested; reconnecting immediately")
+			attempt = 0
+			continue
 		}
 		if err != nil {
 			c.setError(err.Error())
@@ -256,14 +272,14 @@ func (c *controller) runSyncLoop(ctx context.Context) {
 	}
 }
 
-func (c *controller) connectAndServeOnce(ctx context.Context) error {
+func (c *controller) connectAndServeOnce(ctx context.Context) (bool, error) {
 	tlsCfg, err := wire.TLSOptions{Mode: c.tlsMode}.ForURL(c.addr)
 	if err != nil {
-		return fmt.Errorf("tls setup: %w", err)
+		return false, fmt.Errorf("tls setup: %w", err)
 	}
 	client, err := wire.Dial(c.addr, c.token, c.sign, tlsCfg)
 	if err != nil {
-		return fmt.Errorf("wire dial: %w", err)
+		return false, fmt.Errorf("wire dial: %w", err)
 	}
 	defer client.Close()
 
@@ -284,7 +300,7 @@ func (c *controller) connectAndServeOnce(ctx context.Context) error {
 	payload, err := client.Hello(helloCtx, c.machine)
 	cancelHello()
 	if err != nil {
-		return fmt.Errorf("wire hello: %w", err)
+		return false, fmt.Errorf("wire hello: %w", err)
 	}
 	c.setWireConnected(true)
 	if err := c.applyPayload(payload); err != nil {
@@ -303,11 +319,11 @@ func (c *controller) connectAndServeOnce(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return true, ctx.Err()
 	case <-c.reconnectTrigger:
-		return fmt.Errorf("manual reconnect requested")
+		return true, errManualReconnect
 	case err := <-waitCh:
-		return err
+		return true, err
 	}
 }
 
@@ -351,18 +367,24 @@ func (c *controller) swapCore(v2Cfg *core.Config, key string, summary OutboundSu
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
 
+	// 先构建新实例，确认配置合法后再关闭旧实例，避免坏配置导致当前可用代理一起中断。
+	inst, err := core.New(v2Cfg)
+	if err != nil {
+		return err
+	}
+
 	if c.coreInstance != nil {
 		_ = c.coreInstance.Close()
 		c.coreInstance = nil
 	}
 	c.setProxyReady(false)
 
-	var inst *core.Instance
-	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		inst, err = core.New(v2Cfg)
-		if err != nil {
-			return err
+		if attempt > 0 {
+			inst, err = core.New(v2Cfg)
+			if err != nil {
+				return err
+			}
 		}
 		err = inst.Start()
 		if err == nil {

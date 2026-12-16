@@ -11,6 +11,26 @@ type routingRule struct {
 	Domain      json.RawMessage `json:"domain"`
 	Domains     json.RawMessage `json:"domains"`
 	IP          json.RawMessage `json:"ip"`
+	Port        json.RawMessage `json:"port"`
+	Network     json.RawMessage `json:"network"`
+	Protocol    json.RawMessage `json:"protocol"`
+	Source      json.RawMessage `json:"source"`
+	User        json.RawMessage `json:"user"`
+	Attrs       json.RawMessage `json:"attrs"`
+}
+
+func hasRawValue(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""` && s != "[]" && s != "{}"
+}
+
+func matchesCommaTagList(rawTag, target string) bool {
+	for _, part := range strings.Split(rawTag, ",") {
+		if strings.TrimSpace(part) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func ruleMatchesTunInbound(raw json.RawMessage, tunTag string) bool {
@@ -23,12 +43,7 @@ func ruleMatchesTunInbound(raw json.RawMessage, tunTag string) bool {
 		if one == "" {
 			return true
 		}
-		for _, part := range strings.Split(one, ",") {
-			if strings.TrimSpace(part) == tunTag {
-				return true
-			}
-		}
-		return false
+		return matchesCommaTagList(one, tunTag)
 	}
 	var many []string
 	if err := json.Unmarshal(raw, &many); err == nil {
@@ -36,7 +51,7 @@ func ruleMatchesTunInbound(raw json.RawMessage, tunTag string) bool {
 			return true
 		}
 		for _, tag := range many {
-			if tag == tunTag {
+			if matchesCommaTagList(tag, tunTag) {
 				return true
 			}
 		}

@@ -3,8 +3,11 @@ package dns
 import (
 	"context"
 	"io"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -101,20 +104,115 @@ func (h *Handler) isOwnLink(ctx context.Context) bool {
 	return h.ownLinkVerifier != nil && h.ownLinkVerifier.IsOwnLink(ctx)
 }
 
+var defaultVirtualReversePrefixes = []netip.Prefix{
+	// RFC 6598 CGNAT（覆盖 100.127.0.1 及所有自定义 CGNAT TUN 网段）
+	netip.MustParsePrefix("100.64.0.0/10"),
+	// FakeDNS IPv4 / IPv6 虚拟池
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("fc00::/18"),
+	// 历史 TUN 网段兼容
+	netip.MustParsePrefix("172.19.0.0/16"),
+}
+
+var activeTunPrefixes atomic.Pointer[[]netip.Prefix]
+
+// SetActiveTunPrefixes 注册当前活跃 TUN 接口前缀，使自定义非 CGNAT 网段的 PTR 也能立即返回 NXDOMAIN。
+func SetActiveTunPrefixes(prefixes []netip.Prefix) {
+	if len(prefixes) == 0 {
+		activeTunPrefixes.Store(nil)
+		return
+	}
+	valid := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		if p.IsValid() {
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 0 {
+		activeTunPrefixes.Store(nil)
+		return
+	}
+	activeTunPrefixes.Store(&valid)
+}
+
 func isTunVirtualReverseName(name string) bool {
-	s := strings.ToLower(strings.TrimSpace(name))
-	if s == "" {
+	addr, ok := parseReverseDNSAddr(name)
+	if !ok {
 		return false
 	}
-	if !strings.HasSuffix(s, ".") {
-		s += "."
+	for _, p := range defaultVirtualReversePrefixes {
+		if p.Contains(addr) {
+			return true
+		}
 	}
-	// 100.127.0.1/30（本仓库 DefaultTunIPv4）反查域名为 1.0.127.100.in-addr.arpa，
-	// 即 CGNAT 100.64/10 的 127.100 段；必须与默认 TUN 段保持一致，否则 PTR 会漏到上游挂住。
-	return strings.HasSuffix(s, ".19.172.in-addr.arpa.") ||
-		strings.HasSuffix(s, ".18.198.in-addr.arpa.") ||
-		strings.HasSuffix(s, ".19.198.in-addr.arpa.") ||
-		strings.HasSuffix(s, ".127.100.in-addr.arpa.")
+	if active := activeTunPrefixes.Load(); active != nil {
+		for _, p := range *active {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseReverseDNSAddr(name string) (netip.Addr, bool) {
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if strings.HasSuffix(s, ".in-addr.arpa") {
+		ipPart := strings.TrimSuffix(s, ".in-addr.arpa")
+		parts := strings.Split(ipPart, ".")
+		if len(parts) != 4 {
+			return netip.Addr{}, false
+		}
+		var b [4]byte
+		for i := 0; i < 4; i++ {
+			seg := parts[3-i]
+			if seg == "" {
+				return netip.Addr{}, false
+			}
+			v, err := strconv.ParseUint(seg, 10, 8)
+			if err != nil {
+				return netip.Addr{}, false
+			}
+			b[i] = byte(v)
+		}
+		return netip.AddrFrom4(b), true
+	}
+	if strings.HasSuffix(s, ".ip6.arpa") {
+		ipPart := strings.TrimSuffix(s, ".ip6.arpa")
+		parts := strings.Split(ipPart, ".")
+		if len(parts) != 32 {
+			return netip.Addr{}, false
+		}
+		var b [16]byte
+		for i := 0; i < 16; i++ {
+			hi, ok1 := parseHexNibble(parts[31-2*i])
+			lo, ok2 := parseHexNibble(parts[30-2*i])
+			if !ok1 || !ok2 {
+				return netip.Addr{}, false
+			}
+			b[i] = (hi << 4) | lo
+		}
+		return netip.AddrFrom16(b), true
+	}
+	return netip.Addr{}, false
+}
+
+func parseHexNibble(s string) (byte, bool) {
+	if len(s) != 1 {
+		return 0, false
+	}
+	c := s[0]
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func parseTunVirtualPTRQuery(b []byte) (id uint16, q dnsmessage.Question, ok bool) {

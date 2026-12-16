@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   ArrowDown,
   ArrowDownUp,
@@ -33,6 +34,8 @@ import {
   apiErrorMessage,
   fetchMyEditableServer,
   fetchMyEditableServers,
+  fetchStatus,
+  fetchTunProfile,
   saveMyEditableServer,
   type EditableServerDocument,
   type EditableServerSaveResult,
@@ -47,7 +50,7 @@ import {
   asObject,
   moveStep,
   parseConfigJSON,
-  patchDNSServer,
+  patchDNSServerFields,
   patchRule,
   removeStep,
   removeTunTemplate,
@@ -55,10 +58,11 @@ import {
   setRoutingStrategy,
   stageMeta,
   stepsFor,
+  type DnsServerPatch,
   type FlowStep,
   type StageTone,
   type V2flyConfig,
-  type V2flyDnsServer,
+  type V2flyDnsServerEntry,
   type V2flyInbound,
   type V2flyOutbound,
   type V2flyRouteRule,
@@ -131,7 +135,7 @@ function pickStep(
   if (!cfg || index == null) return null;
   if (stage === "in") return (cfg.inbounds?.[index] as V2flyInbound) ?? null;
   if (stage === "dns")
-    return (cfg.dns?.servers?.[index] as V2flyDnsServer) ?? null;
+    return (cfg.dns?.servers?.[index] as V2flyDnsServerEntry) ?? null;
   if (stage === "route")
     return (cfg.routing?.rules?.[index] as V2flyRouteRule) ?? null;
   if (stage === "out") return (cfg.outbounds?.[index] as V2flyOutbound) ?? null;
@@ -165,6 +169,11 @@ export default function ServersPage() {
   const [rawError, setRawError] = useState("");
   const [quickDomain, setQuickDomain] = useState("");
   const [quickCidr, setQuickCidr] = useState("");
+  const [agentMode, setAgentMode] = useState<"remote" | "local" | null>(null);
+  const [tunDefaults, setTunDefaults] = useState<{
+    ipv4?: string;
+    prefix?: number;
+  }>({});
 
   const dirty = useMemo(() => {
     if (!doc || !draft) return false;
@@ -175,6 +184,24 @@ export default function ServersPage() {
     setLoadingRows(true);
     setError("");
     try {
+      const [status, tunProf] = await Promise.all([
+        fetchStatus().catch(() => null),
+        fetchTunProfile().catch(() => null),
+      ]);
+      if (tunProf) {
+        setTunDefaults({
+          ipv4: tunProf.default_tun_ipv4,
+          prefix: tunProf.default_tun_prefix,
+        });
+      }
+      if (status?.mode === "local") {
+        setAgentMode("local");
+        setRows([]);
+        setDoc(null);
+        setDraft(null);
+        return;
+      }
+      setAgentMode("remote");
       const res = await fetchMyEditableServers();
       setRows(res.rows || []);
       setOwner(res.owner || null);
@@ -268,9 +295,9 @@ export default function ServersPage() {
     commit(next);
   };
 
-  const onDnsLine = (line: string) => {
+  const onDnsPatch = (patch: DnsServerPatch) => {
     if (!draft || index == null) return;
-    commit(patchDNSServer(draft, index, line));
+    commit(patchDNSServerFields(draft, index, patch));
   };
 
   const onRule = (p: RulePatch) => {
@@ -288,7 +315,9 @@ export default function ServersPage() {
     if (p.tag != null) ob.tag = p.tag.trim();
     if (p.protocol != null) {
       ob.protocol = p.protocol;
-      const local = ["freedom", "blackhole", "dns"].includes(p.protocol);
+      const local = ["freedom", "blackhole", "dns", "loopback"].includes(
+        p.protocol,
+      );
       if (local) ob.settings = {};
       else if (
         ["trojan", "shadowsocks"].includes(p.protocol) &&
@@ -306,11 +335,18 @@ export default function ServersPage() {
         };
       }
     }
+    const proto = String(ob.protocol || "").toLowerCase();
+    const supportsEndpoint =
+      proto === "trojan" ||
+      proto === "shadowsocks" ||
+      proto === "vmess" ||
+      proto === "vless";
     if (
-      p.network != null ||
-      p.security != null ||
-      p.allowInsecure != null ||
-      p.serverName != null
+      supportsEndpoint &&
+      (p.network != null ||
+        p.security != null ||
+        p.allowInsecure != null ||
+        p.serverName != null)
     ) {
       const stream = { ...(ob.streamSettings || {}) } as Record<
         string,
@@ -330,8 +366,10 @@ export default function ServersPage() {
       if (Object.keys(tls).length) stream.tlsSettings = tls;
       ob.streamSettings = stream;
     }
-    const proto = String(ob.protocol || "").toLowerCase();
-    if (p.address != null || p.port != null || p.secret != null) {
+    if (
+      supportsEndpoint &&
+      (p.address != null || p.port != null || p.secret != null)
+    ) {
       const settings = { ...(ob.settings || {}) } as Record<string, unknown>;
       const port = p.port != null ? Number(p.port) || p.port : undefined;
       if (proto === "trojan" || proto === "shadowsocks") {
@@ -518,6 +556,34 @@ export default function ServersPage() {
     setIndex(first ? first.index : null);
   };
 
+  if (agentMode === "local") {
+    return (
+      <div className="space-y-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            我的服务配置
+          </h1>
+          <p className="text-muted-foreground mt-1 text-sm">
+            本地模式不可编辑远程服务配置
+          </p>
+        </div>
+        <Card>
+          <CardContent className="space-y-3 pt-6">
+            <p className="text-muted-foreground text-sm">
+              请到「运行配置」修改本地 JSON。
+            </p>
+            <Link
+              to="/settings"
+              className="border-border bg-background hover:bg-muted inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors"
+            >
+              前往运行配置
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="space-y-4">
@@ -627,7 +693,7 @@ export default function ServersPage() {
           <div className="flex items-center gap-1">
             <Input
               className="h-8 w-44 font-mono text-xs"
-              placeholder="直连网段 172.19.0.0/16"
+              placeholder="直连网段，如 10.0.0.0/8"
               value={quickCidr}
               onChange={(e) => setQuickCidr(e.target.value)}
               onKeyDown={(e) => {
@@ -969,7 +1035,9 @@ export default function ServersPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => draft && commit(addTunTemplate(draft))}
+                  onClick={() =>
+                    draft && commit(addTunTemplate(draft, tunDefaults))
+                  }
                 >
                   <Plus className="size-3" />
                   添加 TUN 模板
@@ -986,8 +1054,8 @@ export default function ServersPage() {
                   />
                 ) : stage === "dns" ? (
                   <DnsForm
-                    item={current as V2flyDnsServer}
-                    onPatch={onDnsLine}
+                    item={current as V2flyDnsServerEntry}
+                    onPatch={onDnsPatch}
                   />
                 ) : stage === "route" ? (
                   <RuleForm

@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 	pb "github.com/v2fly/v2ray-core/v5/main/z/proto"
 	"github.com/v2fly/v2ray-core/v5/main/z/rocket"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
@@ -29,6 +30,8 @@ type TunProfileResponse struct {
 	ExtraBypassHosts        []string               `json:"extra_bypass_hosts,omitempty"`
 	Services                map[string]interface{} `json:"services,omitempty"`
 	ServerHasTemplate       bool                   `json:"server_has_template"`
+	DefaultTunIPv4          string                 `json:"default_tun_ipv4"`
+	DefaultTunPrefix        int                    `json:"default_tun_prefix"`
 }
 
 func tunProfileResponse(profile rvstore.TunProfile, serverHasTemplate bool, candidates []string, bindEffective string) TunProfileResponse {
@@ -50,6 +53,8 @@ func tunProfileResponse(profile rvstore.TunProfile, serverHasTemplate bool, cand
 		ExtraBypassHosts:        profile.ExtraBypassHosts,
 		Services:                profile.Services,
 		ServerHasTemplate:       serverHasTemplate,
+		DefaultTunIPv4:          singtun.DefaultTunIPv4,
+		DefaultTunPrefix:        singtun.DefaultTunPrefix,
 	}
 }
 
@@ -118,5 +123,9 @@ func (h *Handler) serverHasTUNTemplate() bool {
 	if sc, err := h.store.RVStore().LoadConfigCache(); err == nil && sc != nil {
 		cached = sc.Config
 	}
-	return rocket.ConfigHasTUN(h.hooks.GetRS(), cached)
+	var rs *rocket.RS
+	if h.hooks.GetRS != nil {
+		rs = h.hooks.GetRS()
+	}
+	return rocket.ConfigHasTUN(rs, cached)
 }

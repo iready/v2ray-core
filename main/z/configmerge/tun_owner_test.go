@@ -384,3 +384,35 @@ func TestTunRoutesForeignIPToProxy(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyTunOwnerPolicyWhitelistDoesNotAppendDirectCatchAllAndSupportsCommaInbound(t *testing.T) {
+	raw := `{
+		"services": {"tun": {"tag": "tun-in"}},
+		"outbounds": [
+			{"protocol": "trojan", "tag": "proxy"},
+			{"protocol": "freedom", "tag": "direct"}
+		],
+		"routing": {
+			"rules": [
+				{"type": "field", "inboundTag": ["tbj_in, tun-in"], "ip": ["geoip:cn"], "outboundTag": "direct"},
+				{"type": "field", "inboundTag": ["tbj_in, tun-in"], "outboundTag": "proxy"}
+			]
+		}
+	}`
+	out, err := ApplyTunOwnerPolicy(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	routing, _ := doc["routing"].(map[string]interface{})
+	rules, _ := routing["rules"].([]interface{})
+	if hasTunCatchAllDirect(rules, "tun-in", "direct") {
+		t.Fatalf("whitelist config should not gain trailing catch-all direct rule: %s", out)
+	}
+	if !hasTunFakeDNSProxyRule(rules, "tun-in", "proxy") {
+		t.Fatalf("expected FakeDNS proxy rule targeting whitelist proxy outbound: %s", out)
+	}
+}

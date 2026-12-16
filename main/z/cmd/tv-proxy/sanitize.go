@@ -121,6 +121,8 @@ func stripOutboundBindInterface(ob map[string]any) {
 	}
 	delete(sockopt, "interface")
 	delete(sockopt, "dialerProxy")
+	delete(sockopt, "mark")
+	delete(sockopt, "tproxy")
 	if len(sockopt) == 0 {
 		delete(stream, "sockopt")
 	}

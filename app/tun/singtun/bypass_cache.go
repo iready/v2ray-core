@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const bypassDecisionCacheTTL = 10 * time.Minute
+const (
+	bypassDecisionCacheTTL        = 10 * time.Minute
+	bypassDecisionCacheMaxEntries = 8192
+)
 
 type bypassDecisionCache struct {
 	mu      sync.RWMutex
@@ -46,11 +49,21 @@ func (c *bypassDecisionCache) store(addr netip.Addr, bypass bool) {
 	if !addr.IsValid() {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
 	if c.entries == nil {
 		c.entries = make(map[netip.Addr]bypassDecisionEntry)
+	} else if _, exists := c.entries[addr]; !exists && len(c.entries) >= bypassDecisionCacheMaxEntries {
+		for k, e := range c.entries {
+			if now.After(e.expiry) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= bypassDecisionCacheMaxEntries {
+			c.entries = make(map[netip.Addr]bypassDecisionEntry, 256)
+		}
 	}
-	c.entries[addr] = bypassDecisionEntry{bypass: bypass, expiry: time.Now().Add(bypassDecisionCacheTTL)}
+	c.entries[addr] = bypassDecisionEntry{bypass: bypass, expiry: now.Add(bypassDecisionCacheTTL)}
 	c.mu.Unlock()
 }
 

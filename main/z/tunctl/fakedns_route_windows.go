@@ -13,6 +13,8 @@ import (
 const fakeDNSRouteDest = "198.18.0.0"
 const fakeDNSRouteMask = "255.254.0.0"
 
+var runFakeDNSRouteCmd = runHidden
+
 // ensureWindowsFakeDNSRoute FakeDNS 段必须进 TUN：与 Linux 相同，proxy_list/geoip 常不含 198.18。
 func ensureWindowsFakeDNSRoute(ifIndex int, tunIPv4 string) error {
 	if ifIndex <= 0 {
@@ -22,19 +24,20 @@ func ensureWindowsFakeDNSRoute(ifIndex int, tunIPv4 string) error {
 	if gw == "" {
 		return nil
 	}
-	out, err := runHidden("route", "add", fakeDNSRouteDest, "mask", fakeDNSRouteMask, gw, "metric", "1", "if", strconv.Itoa(ifIndex))
+	clearWindowsFakeDNSRoute()
+	ifIdx := strconv.Itoa(ifIndex)
+	_, err := runFakeDNSRouteCmd("route", "add", fakeDNSRouteDest, "mask", fakeDNSRouteMask, gw, "metric", "1", "if", ifIdx)
 	if err == nil {
 		return nil
 	}
-	msg := string(out)
-	if strings.Contains(msg, "already") || strings.Contains(msg, "已存在") {
+	if _, changeErr := runFakeDNSRouteCmd("route", "change", fakeDNSRouteDest, "mask", fakeDNSRouteMask, gw, "metric", "1", "if", ifIdx); changeErr == nil {
 		return nil
 	}
 	return err
 }
 
 func clearWindowsFakeDNSRoute() {
-	_, _ = runHidden("route", "delete", fakeDNSRouteDest, "mask", fakeDNSRouteMask)
+	_, _ = runFakeDNSRouteCmd("route", "delete", fakeDNSRouteDest, "mask", fakeDNSRouteMask)
 }
 
 func tunPeerIPv4(tunIPv4 string) string {

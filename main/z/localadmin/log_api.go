@@ -42,12 +42,16 @@ func (h *Handler) PutLogProfile(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	prev, prevErr := h.store.LoadLogProfile()
 	if err := h.store.SaveLogProfile(incoming); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	if h.canReloadLocal() {
 		if err := h.reloadLocal(); err != nil {
+			if prevErr == nil {
+				_ = h.store.SaveLogProfile(prev)
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}

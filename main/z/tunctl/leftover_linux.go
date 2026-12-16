@@ -12,8 +12,15 @@ import (
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 )
 
-func rocketTunNetwork() netip.Prefix {
-	p, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", singtun.DefaultTunIPv4, singtun.DefaultTunPrefix))
+func rocketTunNetworkFor(tunIPv4 string, prefix int) netip.Prefix {
+	tunIPv4 = strings.TrimSpace(tunIPv4)
+	if tunIPv4 == "" {
+		tunIPv4 = singtun.DefaultTunIPv4
+	}
+	if prefix <= 0 || prefix > 32 {
+		prefix = singtun.DefaultTunPrefix
+	}
+	p, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", tunIPv4, prefix))
 	if err != nil {
 		return netip.Prefix{}
 	}
@@ -66,10 +73,10 @@ func ifaceIsRocketTun(iface net.Interface, tunNet netip.Prefix) bool {
 	return false
 }
 
-// purgeStaleLinuxTun 清掉 sing-tun 启动失败留下的 tunN / ip rule。
+// purgeStaleLinuxTunFor 清掉 sing-tun 启动失败留下的 tunN / ip rule。
 // tunIf.Start 失败时以前不 Close 设备，热更新空实例会每分钟再 New 一张。
-func purgeStaleLinuxTun() {
-	tunNet := rocketTunNetwork()
+func purgeStaleLinuxTunFor(tunIPv4 string, prefix int) {
+	tunNet := rocketTunNetworkFor(tunIPv4, prefix)
 	if tunNet.IsValid() {
 		for i := 0; i < 8; i++ {
 			if err := exec.Command("ip", "rule", "del", "to", tunNet.String()).Run(); err != nil {

@@ -34,6 +34,44 @@ type HijackSnapshot struct {
 	Paused string `json:"paused,omitempty"`
 }
 
+// HijackDiag 诊断用劫持状态机完整快照。
+type HijackDiag struct {
+	Enabled         bool
+	IfaceGone       bool
+	CNOutage        bool
+	ExternalVPN     bool
+	Wanted          bool
+	ExternalVPNName string
+	PhysicalGateway string
+	CNOutageGateway string
+	Paused          string
+}
+
+func InspectHijackState() HijackDiag {
+	hijackMu.Lock()
+	bits := hijackBits
+	hijackMu.Unlock()
+	enabled := Default().Status().Enabled
+	cnOut := cnOutageActive(bits.cnOutage, bits.cnOutageGateway, bits.physicalGateway)
+	in := hijackInputs{
+		enabled:     enabled,
+		ifaceGone:   bits.ifaceGone,
+		cnOutage:    cnOut,
+		externalVPN: bits.externalVPN,
+	}
+	return HijackDiag{
+		Enabled:         enabled,
+		IfaceGone:       bits.ifaceGone,
+		CNOutage:        cnOut,
+		ExternalVPN:     bits.externalVPN,
+		Wanted:          hijackWanted(in),
+		ExternalVPNName: bits.externalVPNName,
+		PhysicalGateway: bits.physicalGateway,
+		CNOutageGateway: bits.cnOutageGateway,
+		Paused:          hijackPausedReason(in),
+	}
+}
+
 func HijackSnapshotNow() HijackSnapshot {
 	in := liveHijackInputs()
 	if hijackWanted(in) {

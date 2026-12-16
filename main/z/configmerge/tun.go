@@ -2,6 +2,7 @@ package configmerge
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strings"
 
@@ -137,12 +138,8 @@ func marshalDoc(doc map[string]interface{}) (string, error) {
 	return string(out), nil
 }
 
-// injectClientTunIPs 服务端不下发 ips；由客户端默认或 TunProfile.Services 覆盖注入。
+// injectClientTunIPs 服务端默认不下发 ips；若本地未指定且服务端仍带历史冲突段（如 172.19.0.1），则自动迁移到默认段。
 func injectClientTunIPs(tun map[string]interface{}, profile rvstore.TunProfile) {
-	if hasTunIPs(tun) {
-		return
-	}
-	ipv4, prefix := singtun.DefaultTunIPv4, singtun.DefaultTunPrefix
 	if profile.Services != nil {
 		if local, ok := profile.Services["ips"].([]interface{}); ok && len(local) > 0 {
 			if ip, pr, ok := parseTunIPsEntry(local[0]); ok {
@@ -151,11 +148,32 @@ func injectClientTunIPs(tun map[string]interface{}, profile rvstore.TunProfile) 
 			}
 		}
 	}
-	octets, ok := ipv4Octets(ipv4)
+	if hasTunIPs(tun) && !isLegacyServerTunIPs(tun) {
+		return
+	}
+	octets, ok := ipv4Octets(singtun.DefaultTunIPv4)
 	if !ok {
 		return
 	}
-	tun["ips"] = []map[string]interface{}{{"ip": octets, "prefix": prefix}}
+	tun["ips"] = []map[string]interface{}{{"ip": octets, "prefix": singtun.DefaultTunPrefix}}
+}
+
+func isLegacyServerTunIPs(tun map[string]interface{}) bool {
+	ips, ok := tun["ips"].([]interface{})
+	if !ok || len(ips) != 1 {
+		return false
+	}
+	ip, _, ok := parseTunIPsEntry(ips[0])
+	if !ok {
+		return false
+	}
+	got := fmt.Sprintf("%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3])
+	for _, legacy := range singtun.LegacyTunIPv4s {
+		if got == legacy {
+			return true
+		}
+	}
+	return false
 }
 
 func hasTunIPs(tun map[string]interface{}) bool {

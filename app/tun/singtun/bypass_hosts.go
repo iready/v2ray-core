@@ -12,7 +12,7 @@ type hostBypassIndex struct {
 	prefixes *prefixSet
 	names    []string
 	dns      bypassDNSCache
-	mu       sync.Mutex
+	mu       sync.RWMutex
 }
 
 func buildHostBypassIndex(hosts []string) *hostBypassIndex {
@@ -43,6 +43,9 @@ func buildHostBypassIndex(hosts []string) *hostBypassIndex {
 		idx.names = append(idx.names, host)
 	}
 	idx.prefixes = newPrefixSet(prefixes)
+	for _, name := range idx.names {
+		idx.dns.triggerRefresh(name)
+	}
 	return idx
 }
 
@@ -50,9 +53,9 @@ func (idx *hostBypassIndex) contains(addr netip.Addr) bool {
 	if idx == nil {
 		return false
 	}
-	idx.mu.Lock()
+	idx.mu.RLock()
 	_, ok := idx.ips[addr]
-	idx.mu.Unlock()
+	idx.mu.RUnlock()
 	if ok {
 		return true
 	}
@@ -64,13 +67,19 @@ func (idx *hostBypassIndex) contains(addr netip.Addr) bool {
 		if len(resolved) == 0 {
 			continue
 		}
-		idx.mu.Lock()
+		matched := false
 		for _, a := range resolved {
-			idx.ips[a] = struct{}{}
+			if a == addr {
+				matched = true
+				break
+			}
 		}
-		_, ok = idx.ips[addr]
-		idx.mu.Unlock()
-		if ok {
+		if matched {
+			idx.mu.Lock()
+			for _, a := range resolved {
+				idx.ips[a] = struct{}{}
+			}
+			idx.mu.Unlock()
 			return true
 		}
 	}

@@ -1,0 +1,95 @@
+package tunctl
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestAnalyzeInterfacesDiagDetectsConflictAndCompetingVPN(t *testing.T) {
+	ifaces := []InterfaceDiag{
+		{
+			Name:  "Ethernet",
+			Index: 12,
+			MTU:   1500,
+			Up:    true,
+			IPv4s: []string{"172.19.203.10/24"},
+			IPv6s: []string{"2409:8a00:1::10/64"},
+		},
+		{
+			Name:      "utun4",
+			Index:     20,
+			MTU:       1500,
+			Up:        true,
+			IPv4s:     []string{"100.127.0.1/30"},
+			IsVirtual: true,
+		},
+		{
+			Name:      "Tailscale",
+			Index:     25,
+			MTU:       1280,
+			Up:        true,
+			IPv4s:     []string{"100.100.10.2/32"},
+			IsVirtual: true,
+		},
+	}
+
+	// 1. No conflict with 100.127.0.1/30, finds TUN, competing VPN Tailscale, and global IPv6.
+	snap := analyzeInterfacesDiag(ifaces, "100.127.0.1", 30, "utun4")
+	if !snap.TunInterfaceFound || snap.TunInterfaceName != "utun4" {
+		t.Fatalf("expected TUN interface utun4 found, got %+v", snap)
+	}
+	if len(snap.SubnetConflicts) != 0 {
+		t.Fatalf("expected no subnet conflicts, got %v", snap.SubnetConflicts)
+	}
+	if len(snap.CompetingVPNs) != 1 || !strings.Contains(snap.CompetingVPNs[0], "Tailscale") {
+		t.Fatalf("expected Tailscale in CompetingVPNs, got %v", snap.CompetingVPNs)
+	}
+	if !snap.HasGlobalIPv6 {
+		t.Fatal("expected HasGlobalIPv6=true")
+	}
+
+	// 2. Overlapping TUN subnet with Ethernet 172.19.203.10/24 must be flagged.
+	conflictSnap := analyzeInterfacesDiag(ifaces, "172.19.0.1", 16, "utun4")
+	if len(conflictSnap.SubnetConflicts) == 0 || !strings.Contains(conflictSnap.SubnetConflicts[0], "Ethernet") {
+		t.Fatalf("expected subnet conflict with Ethernet, got %v", conflictSnap.SubnetConflicts)
+	}
+}
+
+func TestInspectProxyRulesAndHijackState(t *testing.T) {
+	raw := `{
+		"services": {"tun": {"tag": "tun-in"}},
+		"routing": {"rules": [
+			{"type": "field", "inboundTag": ["tun-in"], "domain": ["geosite:gfw"], "outboundTag": "proxy"},
+			{"type": "field", "inboundTag": ["tun-in"], "outboundTag": "direct"}
+		]}
+	}`
+	summary := InspectProxyRules(raw)
+	if !summary.HasTUNService || !summary.Valid || summary.DomainCount != 1 || len(summary.Geosites) != 1 {
+		t.Fatalf("unexpected proxy rule summary: %+v", summary)
+	}
+
+	hj := InspectHijackState()
+	if hj.Wanted && !hj.Enabled {
+		t.Fatalf("inconsistent hijack state: %+v", hj)
+	}
+}
+
+func TestFindPort53Conflict(t *testing.T) {
+	// Own PID and v2ray-helper are expected owners, not conflicts.
+	okEntries := []port53Entry{
+		{Proto: "UDP", Addr: "127.0.0.1:53", PID: 1001, Proc: "rocket.exe"},
+		{Proto: "UDP", Addr: "127.0.0.1:53", PID: 2002, Proc: "v2ray-helper"},
+		{Proto: "UDP", Addr: "192.168.1.10:53", PID: 3003, Proc: "other.exe"},
+	}
+	if got := findPort53Conflict(okEntries, 1001); got != "" {
+		t.Fatalf("unexpected conflict: %q", got)
+	}
+
+	conflictEntries := append(okEntries, port53Entry{
+		Proto: "UDP", Addr: "127.0.0.1:53", PID: 4004, Proc: "svchost.exe",
+	})
+	got := findPort53Conflict(conflictEntries, 1001)
+	if !strings.Contains(got, "4004") || !strings.Contains(got, "svchost.exe") {
+		t.Fatalf("expected conflict citing pid 4004 svchost.exe, got %q", got)
+	}
+}

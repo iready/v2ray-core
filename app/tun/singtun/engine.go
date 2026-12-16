@@ -3,11 +3,13 @@ package singtun
 import (
 	"context"
 	"log"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	stun "github.com/sagernet/sing-tun"
+	proxydns "github.com/v2fly/v2ray-core/v5/proxy/dns"
 )
 
 var liveUDP atomic.Int32
@@ -89,6 +91,11 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 		return nil, err
 	}
 
+	active := make([]netip.Prefix, 0, len(opts.Inet4Address)+len(opts.Inet6Address))
+	active = append(active, opts.Inet4Address...)
+	active = append(active, opts.Inet6Address...)
+	proxydns.SetActiveTunPrefixes(active)
+
 	return &Engine{tunIf: tunIf, tunStack: tunStack}, nil
 }
 
@@ -96,6 +103,7 @@ func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
+	proxydns.SetActiveTunPrefixes(nil)
 	defer detachInterfaceMonitors()
 	var first error
 	if e.tunStack != nil {

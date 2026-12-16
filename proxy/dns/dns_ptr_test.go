@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"net/netip"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -92,5 +93,44 @@ func TestTunVirtualPTRReturnsNXDomain(t *testing.T) {
 	}
 	if respQ.Name.String() != "1.0.19.172.in-addr.arpa." || respQ.Type != dnsmessage.TypePTR {
 		t.Fatalf("unexpected echoed question: %+v", respQ)
+	}
+}
+
+func TestTunVirtualPTRCoversCGNATAndActiveTunPrefixes(t *testing.T) {
+	t.Cleanup(func() { SetActiveTunPrefixes(nil) })
+
+	cgnatPositives := []string{
+		"1.0.64.100.in-addr.arpa.",  // 100.64.0.1
+		"5.2.88.100.in-addr.arpa.",  // 100.88.2.5
+		"1.0.127.100.in-addr.arpa.", // 100.127.0.1
+		"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.c.f.ip6.arpa.", // fc00::1
+	}
+	for _, name := range cgnatPositives {
+		if !isTunVirtualReverseName(name) {
+			t.Fatalf("expected CGNAT/FakeDNSv6 PTR %q to match", name)
+		}
+	}
+
+	outsideCGNAT := []string{
+		"1.0.63.100.in-addr.arpa.",  // 100.63.0.1 (outside 100.64.0.0/10)
+		"1.0.128.100.in-addr.arpa.", // 100.128.0.1 (outside 100.64.0.0/10)
+		"1.0.255.10.in-addr.arpa.",  // 10.255.0.1 (not registered yet)
+	}
+	for _, name := range outsideCGNAT {
+		if isTunVirtualReverseName(name) {
+			t.Fatalf("expected non-virtual PTR %q NOT to match before registration", name)
+		}
+	}
+
+	SetActiveTunPrefixes([]netip.Prefix{netip.MustParsePrefix("10.255.0.1/30")})
+	if !isTunVirtualReverseName("1.0.255.10.in-addr.arpa.") {
+		t.Fatal("expected registered active TUN prefix 10.255.0.1/30 PTR to match")
+	}
+	if isTunVirtualReverseName("1.0.0.10.in-addr.arpa.") {
+		t.Fatal("unrelated 10.0.0.1 must not match 10.255.0.1/30")
+	}
+	SetActiveTunPrefixes(nil)
+	if isTunVirtualReverseName("1.0.255.10.in-addr.arpa.") {
+		t.Fatal("clearing active TUN prefixes must stop matching 10.255.0.1")
 	}
 }

@@ -48,13 +48,16 @@ export interface V2flyDnsServer {
   domains?: string[];
   skipFallback?: boolean;
   tag?: string;
+  [k: string]: unknown;
 }
+
+export type V2flyDnsServerEntry = string | V2flyDnsServer;
 
 export interface V2flyConfig {
   log?: Record<string, unknown>;
   dns?: {
     queryStrategy?: string;
-    servers?: V2flyDnsServer[];
+    servers?: V2flyDnsServerEntry[];
     fakedns?: unknown[];
   };
   inbounds?: V2flyInbound[];
@@ -63,6 +66,14 @@ export interface V2flyConfig {
   reverse?: { bridges?: unknown[]; portals?: unknown[] };
   services?: Record<string, unknown>;
   [k: string]: unknown;
+}
+
+export function normalizeDnsServer(
+  entry: V2flyDnsServerEntry | undefined,
+): V2flyDnsServer {
+  if (typeof entry === "string") return { address: entry };
+  if (entry && typeof entry === "object") return entry;
+  return {};
 }
 
 export type StageTone = "in" | "dns" | "route" | "out" | "rev" | "raw";
@@ -87,13 +98,8 @@ export interface FlowStep {
   label: string;
 }
 
-const LOCAL_OUT_PROTOCOLS = [
-  "freedom",
-  "blackhole",
-  "dns",
-  "loopback",
-  "blackhole",
-];
+const LOCAL_OUT_PROTOCOLS = ["freedom", "blackhole", "dns", "loopback"];
+const PROXY_INBOUND_PROTOCOLS = new Set(["http", "socks", "mixed"]);
 
 export function asObject(v: unknown): V2flyConfig | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
@@ -259,7 +265,8 @@ export function stepsFor(
     }));
   }
   if (stageId === "dns") {
-    return (cfg.dns?.servers || []).map((s, i) => {
+    return (cfg.dns?.servers || []).map((raw, i) => {
+      const s = normalizeDnsServer(raw);
       const addr = s.address || "(空地址)";
       const domains = s.domains || [];
       return {
@@ -482,8 +489,6 @@ export function patchStep(
 // 新规则插在桥接规则之后、其余规则之前，保证优先于代理规则命中。
 // ---------------------------------------------------------------------------
 
-const BRIDGE_DOMAIN_HINT = "penetrate.";
-
 function ensureDirectOutbound(cfg: V2flyConfig): V2flyConfig {
   const outs = ensureArray(cfg.outbounds);
   if (outs.some((o) => o && o.tag === "direct")) return cfg;
@@ -494,28 +499,67 @@ function ensureDirectOutbound(cfg: V2flyConfig): V2flyConfig {
   return cfg;
 }
 
+function bridgeMatchers(cfg: V2flyConfig): {
+  tags: Set<string>;
+  domains: Set<string>;
+} {
+  const tags = new Set<string>();
+  const domains = new Set<string>();
+  const bridges = Array.isArray(cfg.reverse?.bridges)
+    ? cfg.reverse.bridges
+    : [];
+  for (const b of bridges) {
+    if (!b || typeof b !== "object") continue;
+    const rec = b as Record<string, unknown>;
+    const tag = String(rec.tag || "").trim();
+    const domain = String(rec.domain || "").trim();
+    if (tag) tags.add(tag);
+    if (domain) domains.add(domain);
+  }
+  return { tags, domains };
+}
+
 // 桥接/穿透规则必须留在最前面，直连规则插在这之后。
-function directInsertIndex(rules: V2flyRouteRule[]): number {
+function directInsertIndex(cfg: V2flyConfig, rules: V2flyRouteRule[]): number {
+  const { tags: bridgeTags, domains: bridgeDomains } = bridgeMatchers(cfg);
   let n = 0;
   for (const r of rules) {
     if (!r || typeof r !== "object") break;
     const inbound = asArray<string>(r.inboundTag);
-    const domains = asArray<string>(r.domain);
+    const ruleDomains = asArray<string>(r.domain);
     const isBridge =
-      inbound.includes("bridge") ||
-      domains.some((d) => String(d).includes(BRIDGE_DOMAIN_HINT));
+      inbound.some((t) => bridgeTags.has(String(t).trim())) ||
+      ruleDomains.some((d) => {
+        const raw = String(d).trim();
+        const bare = raw.replace(/^(full|domain|regexp|keyword):/, "");
+        return bridgeDomains.has(raw) || bridgeDomains.has(bare);
+      });
     if (!isBridge) break;
     n++;
   }
   return n;
 }
 
-// 代理入站 tag：用于让直连规则只作用于本地入口，不误伤穿透流量。
+// 代理入站 tag：由入站列表与 services.tun.tag 动态推导，排除穿透桥接入站。
 function proxyInboundTags(cfg: V2flyConfig): string[] {
-  const want = ["tbj_in", "in_2", "tun-in", "tun-dns-in"];
+  const { tags: bridgeTags } = bridgeMatchers(cfg);
+  const tunTag = String(
+    ((cfg.services as Record<string, unknown> | undefined)?.tun as
+      | { tag?: unknown }
+      | undefined)?.tag || "",
+  ).trim();
   return ensureArray(cfg.inbounds)
-    .map((ib) => String(ib?.tag || ""))
-    .filter((t) => want.includes(t));
+    .map((ib) => ({
+      tag: String(ib?.tag || "").trim(),
+      proto: String(ib?.protocol || "").trim().toLowerCase(),
+    }))
+    .filter(
+      ({ tag, proto }) =>
+        tag !== "" &&
+        !bridgeTags.has(tag) &&
+        (PROXY_INBOUND_PROTOCOLS.has(proto) || (tunTag !== "" && tag === tunTag)),
+    )
+    .map(({ tag }) => tag);
 }
 
 // 加入直连域名。重复时返回原对象（调用方可据此提示「已存在」）。
@@ -553,7 +597,7 @@ export function addDirectDomain(
   };
   const tags = proxyInboundTags(next);
   if (tags.length) rule.inboundTag = tags;
-  const at = directInsertIndex(rules);
+  const at = directInsertIndex(next, rules);
   next.routing.rules = [...rules.slice(0, at), rule, ...rules.slice(at)];
   return { config: next, added: true, index: at };
 }
@@ -589,7 +633,7 @@ export function addDirectCIDR(
   };
   const tags = proxyInboundTags(next);
   if (tags.length) rule.inboundTag = tags;
-  const at = directInsertIndex(rules);
+  const at = directInsertIndex(next, rules);
   next.routing.rules = [...rules.slice(0, at), rule, ...rules.slice(at)];
   return { config: next, added: true, index: at };
 }
@@ -667,52 +711,84 @@ export function setDNSStrategy(
   return next;
 }
 
-// 一行式 DNS 编辑：`地址 | domain1,domain2`，对齐 rocket-service 的输入形态。
-export function patchDNSServer(
+export interface DnsServerPatch {
+  address?: string;
+  domains?: string;
+  skipFallback?: boolean;
+}
+
+// 修改 DNS server 字段：兼容纯字符串与对象条目，保留其余扩展字段。
+export function patchDNSServerFields(
   cfg: V2flyConfig,
   index: number,
-  line: string,
+  patch: DnsServerPatch,
 ): V2flyConfig {
   const next = cloneConfig(cfg);
   next.dns = next.dns || {};
   const servers = ensureArray(next.dns.servers);
-  const parts = String(line || "")
-    .split("|")
-    .map((s) => s.trim());
-  const address = parts[0] || "";
-  const domains = parts.length > 1 ? lines(parts.slice(1).join("|")) : [];
-  const cur = servers[index] as V2flyDnsServer | undefined;
-  const base: V2flyDnsServer = { ...(cur || {}) };
-  base.address = address;
-  if (domains.length) base.domains = domains;
-  else delete base.domains;
+  const base: V2flyDnsServer = { ...normalizeDnsServer(servers[index]) };
+  if (patch.address != null) {
+    base.address = patch.address.trim();
+  }
+  if (patch.domains != null) {
+    const domains = lines(patch.domains);
+    if (domains.length) base.domains = domains;
+    else delete base.domains;
+  }
+  if (patch.skipFallback != null) {
+    if (patch.skipFallback) base.skipFallback = true;
+    else delete base.skipFallback;
+  }
   next.dns.servers = servers.map((s, i) => (i === index ? base : s));
   return next;
 }
 
-export function dnsServerLine(s: V2flyDnsServer): string {
-  const domains = ensureArray(s.domains);
+export function dnsServerLine(s: V2flyDnsServerEntry): string {
+  const item = normalizeDnsServer(s);
+  const domains = ensureArray(item.domains);
   return domains.length
-    ? `${s.address || ""} | ${domains.join(",")}`
-    : String(s.address || "");
+    ? `${item.address || ""} | ${domains.join(",")}`
+    : String(item.address || "");
 }
 
-// TUN 模板开关与基础字段，对齐 rocket-service 的 stage 级操作。
-export function addTunTemplate(cfg: V2flyConfig): V2flyConfig {
+function parseIPv4Octets(ip?: string): number[] | null {
+  if (!ip) return null;
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map((p) => Number.parseInt(p, 10));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+// TUN 模板开关与基础字段；默认地址从后端获取，不写死冲突私网段。
+export function addTunTemplate(
+  cfg: V2flyConfig,
+  defaults?: { ipv4?: string; prefix?: number },
+): V2flyConfig {
   const next = cloneConfig(cfg);
   next.services = { ...(next.services || {}) };
-  next.services.tun = {
+  const octets = parseIPv4Octets(defaults?.ipv4);
+  const prefix =
+    typeof defaults?.prefix === "number" &&
+    defaults.prefix > 0 &&
+    defaults.prefix <= 32
+      ? defaults.prefix
+      : undefined;
+  const tun: Record<string, unknown> = {
     name: "tun0",
     tag: "tun-in",
     mtu: 1500,
     route_mode: "proxy_list",
-    ips: [{ ip: [172, 19, 0, 1], prefix: 30 }],
     sniffingSettings: {
       enabled: true,
       metadataOnly: true,
       destinationOverride: ["fakedns", "http", "tls"],
     },
   };
+  if (octets) {
+    tun.ips = [prefix != null ? { ip: octets, prefix } : { ip: octets }];
+  }
+  next.services.tun = tun;
   return next;
 }
 

@@ -45,11 +45,6 @@ func prepareDirectOutboundBypass(addr netip.Addr) {
 	defaultManager.ensureBypassHost(addr.String())
 }
 
-// prepareChinaOutboundBypass 保留旧名给 SetOutboundBypassPrepare；语义已扩为全部直连公网 IP。
-func prepareChinaOutboundBypass(addr netip.Addr) {
-	prepareDirectOutboundBypass(addr)
-}
-
 func netipAddrFromIP(ip net.IP) (netip.Addr, bool) {
 	if ip4 := ip.To4(); ip4 != nil {
 		return netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}), true

@@ -89,19 +89,24 @@ func extractExplicitHostname(token string) string {
 	if token == "" {
 		return ""
 	}
-	lower := strings.ToLower(token)
-	if strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:") {
-		return ""
-	}
 	host := token
-	if idx := strings.Index(token, ":"); idx > 0 {
+	if idx := strings.Index(token, ":"); idx >= 0 {
 		prefix := strings.ToLower(token[:idx])
 		switch prefix {
-		case "domain", "full", "regexp":
+		case "domain", "full":
 			host = strings.TrimSpace(token[idx+1:])
+		default:
+			return ""
 		}
 	}
-	if host == "" || strings.Contains(host, "*") {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" || strings.Contains(host, ":") || strings.ContainsAny(host, "*[]()|\\^$ ?/\t") {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	if !strings.Contains(host, ".") {
 		return ""
 	}
 	return host

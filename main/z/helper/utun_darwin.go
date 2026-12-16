@@ -438,6 +438,12 @@ func (s *Server) refreshBypassGateway() error {
 	same := gateway == s.bypassGateway && (src == "" || src == s.bypassSrc)
 	hosts := append([]string(nil), s.bypassHosts...)
 	networks := append([]string(nil), s.bypassNetworks...)
+	var oldDynamic []string
+	oldGw := s.bypassGateway
+	if !same && len(s.dynamicBypassHosts) > 0 {
+		oldDynamic = mapKeys(s.dynamicBypassHosts)
+		s.dynamicBypassHosts = nil
+	}
 	s.mu.Unlock()
 	if same {
 		added, err := ensureDarwinBypassPresent(hosts, networks, gateway, src)
@@ -451,6 +457,9 @@ func (s *Server) refreshBypassGateway() error {
 	}
 	if err := retargetDarwinBypass(hosts, networks, gateway, src); err != nil {
 		return err
+	}
+	if len(oldDynamic) > 0 {
+		go removeDarwinBypassHostsWithGateway(oldDynamic, oldGw)
 	}
 	s.mu.Lock()
 	s.bypassGateway = gateway

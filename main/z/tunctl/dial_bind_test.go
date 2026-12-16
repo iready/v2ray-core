@@ -74,13 +74,20 @@ func TestDialBindCacheFollowsUpdate(t *testing.T) {
 }
 
 func TestIsVirtualBindIfaceName(t *testing.T) {
-	virtual := []string{"utun0", "utun4", "tun0", "tap0", "wg0", "ipsec0", "tailscale0", "OpenVPN Wintun", "OpenVPN Data Channel Offload", "WireGuard Tunnel", "awdl0", "bridge0"}
+	virtual := []string{
+		"utun0", "utun4", "tun0", "tap0", "wg0", "ipsec0", "tailscale0",
+		"OpenVPN Wintun", "OpenVPN Data Channel Offload", "WireGuard Tunnel",
+		"awdl0", "bridge0",
+		"vEthernet (WSL)", "vEthernet (Default Switch)",
+		"VMware Network Adapter VMnet8", "VirtualBox Host-Only Network",
+		"Clash", "Sangfor SSL VPN", "docker0",
+	}
 	for _, name := range virtual {
 		if !isVirtualBindIfaceName(name) {
 			t.Fatalf("%q should be treated as virtual", name)
 		}
 	}
-	physical := []string{"en0", "en1", "eth0", "wlan0", "Ethernet", "Wi-Fi"}
+	physical := []string{"en0", "en1", "eth0", "wlan0", "Ethernet", "Wi-Fi", "以太网", "WLAN"}
 	for _, name := range physical {
 		if isVirtualBindIfaceName(name) {
 			t.Fatalf("%q should be treated as physical", name)

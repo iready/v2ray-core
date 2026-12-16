@@ -10,7 +10,7 @@ import {
 } from '@/api/client'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 
 function formatDiagnoseLog(report: DiagnoseReport): string {
   const lines: string[] = [`$ rocket diagnose`, `# ${new Date().toLocaleString()}`, '']
@@ -20,13 +20,25 @@ function formatDiagnoseLog(report: DiagnoseReport): string {
     if (report.fix) lines.push(`FIX:     ${report.fix}`)
     lines.push('')
   }
+  let currentSection = ''
   for (const ch of report.checks) {
+    const section = ch.section?.trim() || ''
+    if (section && section !== currentSection) {
+      currentSection = section
+      lines.push(`[${section}]`)
+      lines.push('')
+    }
     const tag = ch.level === 'ok' ? 'PASS' : ch.level === 'warn' ? 'WARN' : 'FAIL'
     const mark = ch.level === 'ok' ? '✓' : ch.level === 'warn' ? '!' : '✗'
     lines.push(`[${mark}] ${tag.padEnd(4)} ${ch.title}${ch.elapsed ? ` (${ch.elapsed})` : ''}`)
     lines.push(`      ${ch.detail}`)
-    if (ch.hint) {
-      lines.push(`      hint: ${ch.hint}`)
+    if (ch.details && ch.details.length > 0) {
+      for (const d of ch.details) {
+        lines.push(`        ${d}`)
+      }
+    }
+    if (ch.hint && ch.level !== 'ok') {
+      lines.push(`      -> ${ch.hint}`)
     }
     lines.push('')
   }
@@ -68,9 +80,7 @@ export default function DiagnosePage() {
         '$ rocket diagnose',
         `# ${new Date().toLocaleString()}`,
         '',
-        'running checks…',
-        '  · 管理员权限 / 控制面 / 实例 / TUN',
-        '  · 绑网卡 / DNS / 国内·外网 HTTPS（单项限时，卡网也会在约 14s 内返回）',
+        '正在排查...',
         '',
       ].join('\n'),
     )
@@ -80,11 +90,7 @@ export default function DiagnosePage() {
       setDiagLog(formatDiagnoseLog(report))
     } catch (e: unknown) {
       const msg = apiErrorMessage(e, '排查失败或超时')
-      setDiagLog(
-        (prev) =>
-          `${prev}\n✗ ERROR ${msg}\n` +
-          `提示：网络卡死时排查也可能超时；可先关 TUN 恢复国内，再重试。\n`,
-      )
+      setDiagLog((prev) => `${prev}\n✗ ERROR ${msg}\n`)
       toast.error(msg)
     } finally {
       setDiagLoading(false)
@@ -122,7 +128,7 @@ export default function DiagnosePage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">排查</h1>
           <p className="text-muted-foreground mt-1 text-sm">
-            权限、TUN、DNS、连通性一键检测；完整过程输出在下方日志。
+            检测权限、TUN、路由、DNS 与代理连通性
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -151,7 +157,6 @@ export default function DiagnosePage() {
       <Card>
         <CardHeader>
           <CardTitle>检测结果</CardTitle>
-          <CardDescription>与 CLI `rocket diagnose` 同一套检查</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           {diag ? (
@@ -179,7 +184,7 @@ export default function DiagnosePage() {
             ref={diagLogRef}
             className="max-h-[36rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-zinc-100"
           >
-            {diagLog || '# 点击「开始排查」后，完整检测过程会输出在这里'}
+            {diagLog || '# 点击「开始排查」开始检测'}
           </pre>
         </CardContent>
       </Card>

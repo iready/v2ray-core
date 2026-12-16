@@ -32,3 +32,10 @@ func TestMatchesBypassDomain(t *testing.T) {
 		t.Fatal("suffix collision")
 	}
 }
+
+func TestNormalizeBypassPatterns(t *testing.T) {
+	got := normalizeBypassPatterns([]string{" Apple.COM. ", "", "apple.com", " icloud.com "})
+	if len(got) != 2 || got[0] != "apple.com" || got[1] != "icloud.com" {
+		t.Fatalf("normalizeBypassPatterns=%v want [apple.com icloud.com]", got)
+	}
+}

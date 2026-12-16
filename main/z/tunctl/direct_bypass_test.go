@@ -25,3 +25,31 @@ func TestDeriveDirectBypassSetSkipsGeoIP(t *testing.T) {
 		t.Fatalf("hosts=%v want ntp.aliyun.com", got.Hosts)
 	}
 }
+
+func TestDeriveDirectBypassSetRejectsRegexKeywordExtAndIPHosts(t *testing.T) {
+	raw := `{
+		"routing":{"rules":[
+			{"inboundTag":["tun-in"],"domain":[
+				"regexp:.*\\.cn$",
+				"keyword:taobao",
+				"ext:geosite.dat:cn",
+				"geosite:cn",
+				"dotless:localhost",
+				"1.2.3.4",
+				"domain:Example.COM.",
+				"full:ntp.aliyun.com",
+				"api.example.org"
+			],"outboundTag":"direct"}
+		]}
+	}`
+	got := deriveDirectBypassSet(raw, "tun-in")
+	want := []string{"example.com", "ntp.aliyun.com", "api.example.org"}
+	if len(got.Hosts) != len(want) {
+		t.Fatalf("hosts=%v want %v", got.Hosts, want)
+	}
+	for i, w := range want {
+		if got.Hosts[i] != w {
+			t.Fatalf("hosts[%d]=%q want %q (%v)", i, got.Hosts[i], w, got.Hosts)
+		}
+	}
+}

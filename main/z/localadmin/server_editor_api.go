@@ -2,6 +2,7 @@ package localadmin
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -10,8 +11,16 @@ import (
 	"github.com/v2fly/v2ray-core/v5/main/z/wire"
 )
 
-// editorClient 取当前 wire 客户端；未连接服务端时直接写 503。
+// editorClient 取当前 wire 客户端；本地模式或未连接服务端时直接返回对应错误响应。
 func (h *Handler) editorClient(c *gin.Context) *wire.Client {
+	if cfg, err := h.store.Load(); err == nil && cfg.EffectiveMode() == "local" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前为本地模式，仅远程模式支持服务端配置编辑"})
+		return nil
+	}
+	if h.hooks.GetRS == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Rocket Agent 未启动"})
+		return nil
+	}
 	rs := h.hooks.GetRS()
 	if rs == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Rocket Agent 未启动"})
@@ -52,10 +61,24 @@ func (h *Handler) GetMyServer(c *gin.Context) {
 	defer cancel()
 	result, err := client.GetEditableServer(ctx, id)
 	if err != nil {
-		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		c.JSON(mapEditableServerErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func mapEditableServerErrorStatus(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "无权") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "permission") {
+		return http.StatusForbidden
+	}
+	if strings.Contains(lower, "不存在") || strings.Contains(lower, "not found") {
+		return http.StatusNotFound
+	}
+	return http.StatusBadGateway
 }
 
 // PutMyServer 保存并推送服务端配置。version 用于乐观锁，冲突返回 409。

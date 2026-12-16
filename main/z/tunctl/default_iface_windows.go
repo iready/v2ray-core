@@ -12,15 +12,13 @@ import (
 func preferredAutoBindInterface() (string, error) {
 	var idx uint32
 	sa := &windows.SockaddrInet4{Addr: [4]byte{8, 8, 8, 8}}
-	if err := windows.GetBestInterfaceEx(sa, &idx); err != nil {
-		return "", err
+	if err := windows.GetBestInterfaceEx(sa, &idx); err == nil {
+		if iface, err := net.InterfaceByIndex(int(idx)); err == nil && ifaceIsBindCandidate(*iface) {
+			return iface.Name, nil
+		}
 	}
-	iface, err := net.InterfaceByIndex(int(idx))
-	if err != nil {
-		return "", err
+	if candidates := ListBindInterfaceCandidates(); len(candidates) > 0 {
+		return candidates[0], nil
 	}
-	if !ifaceIsBindCandidate(*iface) {
-		return "", errNoDefaultRouteIface
-	}
-	return iface.Name, nil
+	return "", errNoDefaultRouteIface
 }

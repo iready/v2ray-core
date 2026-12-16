@@ -18,6 +18,8 @@ type BypassPlan struct {
 	IncludeLAN      bool
 	// TrueResolveDomains 额外绕行里的域名。先真解析，再按解析出的 IP 写系统绕行。
 	TrueResolveDomains []string
+	// PhysicalDNS 绑物理网卡探测与拨号解析使用的 DNS 主机列表。
+	PhysicalDNS []string
 }
 
 func boolDefault(v *bool, def bool) bool {
@@ -69,7 +71,8 @@ func BuildBypassPlan(profile rvstore.TunProfile, wireURL string, configJSONs ...
 		}
 	}
 	// 国内 DNS 上游始终绕行/排除（不依赖 config 是否已含 services.tun）。
-	for _, cnHost := range profile.EffectiveCNResolverHosts() {
+	cnHosts := profile.EffectiveCNResolverHosts()
+	for _, cnHost := range cnHosts {
 		hosts = append(hosts, cnHost)
 		if p, err := netip.ParsePrefix(cnHost + "/32"); err == nil {
 			excludes = append(excludes, p)
@@ -104,6 +107,7 @@ func BuildBypassPlan(profile rvstore.TunProfile, wireURL string, configJSONs ...
 		IncludeLoopback:    includeLoopback,
 		IncludeLAN:         includeLAN,
 		TrueResolveDomains: uniqueNonEmptyStrings(trueResolveDomains),
+		PhysicalDNS:        cnHosts,
 	}
 }
 

@@ -357,6 +357,8 @@ export interface TunProfile {
   extra_bypass_hosts?: string[]
   services?: Record<string, unknown>
   server_has_template: boolean
+  default_tun_ipv4?: string
+  default_tun_prefix?: number
 }
 
 export async function fetchTunProfile(): Promise<TunProfile> {
@@ -763,10 +765,12 @@ export async function fetchFaultCopy(i: number): Promise<string> {
 
 export interface DiagnoseCheck {
   id: string
+  section?: string
   title: string
   ok: boolean
   level: 'ok' | 'warn' | 'fail' | string
   detail: string
+  details?: string[]
   hint?: string
   elapsed?: string
 }
@@ -782,7 +786,7 @@ export interface DiagnoseReport {
 
 export async function runDiagnose(): Promise<DiagnoseReport> {
   // 后端单项/整体已有超时；前端再兜一层，避免卡顿时页面一直转圈
-  const { data } = await api.post<DiagnoseReport>('/diagnose', null, { timeout: 20000 })
+  const { data } = await api.post<DiagnoseReport>('/diagnose', null, { timeout: 25000 })
   return data
 }
 

@@ -31,6 +31,11 @@ func proxyListModeEnabled() bool {
 	return proxyListMode
 }
 
+// ProxyListModeEnabled 返回用户态 proxy_list 分流开关是否启用。
+func ProxyListModeEnabled() bool {
+	return proxyListModeEnabled()
+}
+
 // shouldBypassPreMatch sing-tun gvisor TCP 对 ErrBypass 会直接丢连接，国内/直连须走 userspace。
 func (h *Handler) shouldBypassPreMatch(network string, source, destination M.Socksaddr) bool {
 	_ = network

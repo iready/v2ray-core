@@ -4,6 +4,7 @@ package tunctl
 
 import (
 	"net/netip"
+	"strings"
 	"sync"
 
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
@@ -13,6 +14,9 @@ import (
 type Manager struct {
 	mu         sync.Mutex
 	active     bool
+	ifName     string
+	tunIPv4    string
+	tunPrefix  int
 	bypassPlan BypassPlan
 	routePlan  RoutePlan
 }
@@ -36,6 +40,7 @@ func (m *Manager) Status() Status {
 	return Status{
 		Enabled:         m.active && !userOptedOut(),
 		HelperInstalled: true,
+		IfName:          m.ifName,
 	}
 }
 
@@ -60,7 +65,8 @@ func (m *Manager) ApplyBypass() error { return nil }
 
 func (m *Manager) EnableFromConfig(raw string) error {
 	p := ParseTUNParams(raw)
-	return m.Enable(p.Name, p.MTU)
+	inet4, prefix := p.FirstInet4()
+	return m.Enable(p.Name, p.MTU, inet4, prefix)
 }
 
 func (m *Manager) applyPlatformLocked() {
@@ -72,7 +78,7 @@ func (m *Manager) applyPlatformLocked() {
 	})
 }
 
-func (m *Manager) Enable(name string, mtu uint32) error {
+func (m *Manager) Enable(name string, mtu uint32, inet4 string, prefix int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.active {
@@ -80,6 +86,16 @@ func (m *Manager) Enable(name string, mtu uint32) error {
 	}
 	_ = name
 	_ = mtu
+	inet4 = strings.TrimSpace(inet4)
+	if inet4 == "" {
+		inet4 = singtun.DefaultTunIPv4
+	}
+	if prefix <= 0 || prefix > 32 {
+		prefix = singtun.DefaultTunPrefix
+	}
+	m.tunIPv4 = inet4
+	m.tunPrefix = prefix
+	m.ifName = ""
 	m.applyPlatformLocked()
 	m.active = true
 	return nil
@@ -87,38 +103,62 @@ func (m *Manager) Enable(name string, mtu uint32) error {
 
 func (m *Manager) Disable() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	clearLinuxFakeDNSRoute()
+	tunIPv4, tunPrefix := m.tunIPv4, m.tunPrefix
+	clearLinuxFakeDNSRouteForIP(tunIPv4)
 	restoreLinuxTunDNS()
 	restoreLinuxRPFilter()
-	purgeStaleLinuxTun()
+	purgeStaleLinuxTunFor(tunIPv4, tunPrefix)
 	singtun.ResetPlatform()
 	singtun.ClearBypassDecisionCache()
 	m.active = false
+	m.ifName = ""
+	m.tunIPv4 = ""
+	m.tunPrefix = 0
+	m.mu.Unlock()
 	return nil
 }
 
 func (m *Manager) ApplyRoutes() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.active {
+		m.mu.Unlock()
 		return nil
 	}
+	tunIPv4 := m.tunIPv4
+	m.mu.Unlock()
 	loosenLinuxRPFilter()
-	return ensureLinuxFakeDNSRoute()
+	dev, err := ensureLinuxFakeDNSRouteForIP(tunIPv4)
+	if dev != "" {
+		m.mu.Lock()
+		if m.active {
+			m.ifName = dev
+		}
+		m.mu.Unlock()
+	}
+	return err
 }
 
 func (m *Manager) ApplyDNS() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.active {
+		m.mu.Unlock()
 		return nil
 	}
+	tunIPv4 := m.tunIPv4
+	m.mu.Unlock()
 	loosenLinuxRPFilter()
 	if err := applyLinuxTunDNS(); err != nil {
 		return err
 	}
-	return ensureLinuxFakeDNSRoute()
+	dev, err := ensureLinuxFakeDNSRouteForIP(tunIPv4)
+	if dev != "" {
+		m.mu.Lock()
+		if m.active {
+			m.ifName = dev
+		}
+		m.mu.Unlock()
+	}
+	return err
 }
 
 func (m *Manager) RefreshDNS() error { return m.ApplyDNS() }

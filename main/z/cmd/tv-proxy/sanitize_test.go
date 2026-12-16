@@ -50,7 +50,7 @@ func TestSanitizeTrojanAndStripDesktopConstructs(t *testing.T) {
 	}
 
 	text := string(cleanJSON)
-	for _, forbidden := range []string{"services", "fakedns", "geosite", "geoip", `"en0"`, "dokodemo-door"} {
+	for _, forbidden := range []string{"services", "fakedns", "geosite", "geoip", `"en0"`, "dokodemo-door", `"mark"`} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("sanitized json still contains %q: %s", forbidden, text)
 		}

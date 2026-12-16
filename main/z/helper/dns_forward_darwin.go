@@ -129,18 +129,24 @@ func (f *dnsForwarder) stopLocked() {
 	}
 }
 
+const maxConcurrentDNSForward = 128
+
+var dnsForwardBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4096)
+		return &b
+	},
+}
+
 func runDNSForward(tunConn *net.UDPConn, target *net.UDPAddr, done <-chan struct{}) {
 	buf := make([]byte, 4096)
+	sem := make(chan struct{}, maxConcurrentDNSForward)
 	for {
 		if isDone(done) {
 			return
 		}
-		_ = tunConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, client, err := tunConn.ReadFromUDP(buf)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
 			if isDone(done) || errors.Is(err, net.ErrClosed) {
 				return
 			}
@@ -148,19 +154,27 @@ func runDNSForward(tunConn *net.UDPConn, target *net.UDPAddr, done <-chan struct
 			continue
 		}
 		query := append([]byte(nil), buf[:n]...)
-		go func(client *net.UDPAddr, query []byte) {
-			resp, err := exchangeDNS(target, query)
-			if err != nil || len(resp) == 0 {
-				if err != nil {
-					log.Printf("dns forward exchange: %v", err)
+		select {
+		case sem <- struct{}{}:
+			go func(client *net.UDPAddr, query []byte) {
+				defer func() { <-sem }()
+				resp, err := exchangeDNS(target, query)
+				if err != nil || len(resp) == 0 {
+					if err != nil {
+						log.Printf("dns forward exchange: %v", err)
+					}
+					resp = dnsServFailResponse(query)
 				}
-				resp = dnsServFailResponse(query)
+				if len(resp) == 0 || isDone(done) {
+					return
+				}
+				_, _ = tunConn.WriteToUDP(resp, client)
+			}(client, query)
+		default:
+			if resp := dnsServFailResponse(query); len(resp) > 0 && !isDone(done) {
+				_, _ = tunConn.WriteToUDP(resp, client)
 			}
-			if isDone(done) {
-				return
-			}
-			_, _ = tunConn.WriteToUDP(resp, client)
-		}(client, query)
+		}
 	}
 }
 
@@ -174,12 +188,13 @@ func isDone(done <-chan struct{}) bool {
 }
 
 func dnsServFailResponse(query []byte) []byte {
-	if len(query) < 2 {
+	// 标准 DNS 报文头至少 12 字节；短畸形包直接丢弃，避免越界 panic。
+	if len(query) < 12 {
 		return nil
 	}
 	resp := append([]byte(nil), query...)
-	resp[2] |= 0x80 // QR=1
-	resp[3] |= 0x02 // RCODE=2 SERVFAIL
+	resp[2] |= 0x80                // QR=1
+	resp[3] = (resp[3] & 0xf0) | 2 // RCODE=2 SERVFAIL
 	return resp
 }
 
@@ -193,7 +208,9 @@ func exchangeDNS(target *net.UDPAddr, query []byte) ([]byte, error) {
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
-	resp := make([]byte, 4096)
+	bp := dnsForwardBufPool.Get().(*[]byte)
+	defer dnsForwardBufPool.Put(bp)
+	resp := *bp
 	n, err := conn.Read(resp)
 	if err != nil {
 		return nil, err
