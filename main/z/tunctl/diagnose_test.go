@@ -93,3 +93,57 @@ func TestFindPort53Conflict(t *testing.T) {
 		t.Fatalf("expected conflict citing pid 4004 svchost.exe, got %q", got)
 	}
 }
+
+func TestDarwinRouteCoversFakeDNS(t *testing.T) {
+	tests := []struct {
+		name  string
+		line  string
+		tunIf string
+		want  bool
+	}{
+		{
+			name:  "quarter-space 192.0.0/2 on utun4 covers 198.18.0.0/15",
+			line:  "192.0.0/2          link#23            USc                 utun4",
+			tunIf: "utun4",
+			want:  true,
+		},
+		{
+			name:  "half-space 128.0/1 on utun4 covers 198.18.0.0/15",
+			line:  "128.0/1            link#23            USc                 utun4",
+			tunIf: "utun4",
+			want:  true,
+		},
+		{
+			name:  "explicit 198.18/15 route",
+			line:  "198.18/15          link#23            USc                 utun4",
+			tunIf: "utun4",
+			want:  true,
+		},
+		{
+			name:  "192.0.0/2 on wrong interface does not count",
+			line:  "192.0.0/2          172.19.203.254     UGSc                en0",
+			tunIf: "utun4",
+			want:  false,
+		},
+		{
+			name:  "128.0/2 does not cover 198.18.0.0/15",
+			line:  "128.0/2            link#23            USc                 utun4",
+			tunIf: "utun4",
+			want:  false,
+		},
+		{
+			name:  "192.168.0/16 on utun4 does not cover 198.18.0.0/15",
+			line:  "192.168.0/16       link#23            USc                 utun4",
+			tunIf: "utun4",
+			want:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := darwinRouteCoversFakeDNS(tc.line, tc.tunIf); got != tc.want {
+				t.Fatalf("darwinRouteCoversFakeDNS(%q, %q) = %v, want %v", tc.line, tc.tunIf, got, tc.want)
+			}
+		})
+	}
+}

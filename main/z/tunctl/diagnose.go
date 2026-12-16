@@ -278,6 +278,60 @@ func isFakeDNSRouteLine(line string) bool {
 	return strings.Contains(lower, "198.18.0.0") || strings.Contains(lower, "198.18.0/15") || strings.Contains(lower, "198.18/15")
 }
 
+var (
+	fakeDNSFirstIP = netip.MustParseAddr("198.18.0.0")
+	fakeDNSLastIP  = netip.MustParseAddr("198.19.255.255")
+)
+
+// darwinRouteCoversFakeDNS 判断 macOS `netstat -rn -f inet` 的单行路由是否已将 198.18.0.0/15 导向 TUN 网卡。
+// macOS 使用 0/2、64/2、128.0/2、192.0.0/2 四段劫持，其中 192.0.0/2 -> utunX 已完整覆盖 FakeDNS 段，不需单独再写 198.18/15。
+func darwinRouteCoversFakeDNS(line, tunIf string) bool {
+	if isFakeDNSRouteLine(line) {
+		return true
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 4 {
+		return false
+	}
+	netif := fields[3]
+	if tunIf != "" {
+		if netif != tunIf {
+			return false
+		}
+	} else if !strings.HasPrefix(strings.ToLower(netif), "utun") {
+		return false
+	}
+	p, ok := parseBSDShortIPv4Prefix(fields[0])
+	if !ok {
+		return false
+	}
+	return p.Contains(fakeDNSFirstIP) && p.Contains(fakeDNSLastIP)
+}
+
+// parseBSDShortIPv4Prefix 解析 macOS netstat 缩写网段（如 "192.0.0/2"、"128.0/1"、"198.18/15"、"0/2"）。
+func parseBSDShortIPv4Prefix(token string) (netip.Prefix, bool) {
+	if p, err := netip.ParsePrefix(token); err == nil && p.Addr().Is4() {
+		return p.Masked(), true
+	}
+	slash := strings.IndexByte(token, '/')
+	if slash <= 0 {
+		return netip.Prefix{}, false
+	}
+	head, bits := token[:slash], token[slash+1:]
+	parts := strings.Split(head, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Prefix{}, false
+	}
+	for len(parts) < 4 {
+		parts = append(parts, "0")
+	}
+	p, err := netip.ParsePrefix(strings.Join(parts, ".") + "/" + bits)
+	if err != nil || !p.Addr().Is4() {
+		return netip.Prefix{}, false
+	}
+	return p.Masked(), true
+}
+
 func isKeyIPv6RouteLine(line string) bool {
 	lower := strings.ToLower(strings.TrimSpace(line))
 	if lower == "" {

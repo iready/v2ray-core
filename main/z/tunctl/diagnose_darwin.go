@@ -100,12 +100,13 @@ func collectPlatformTunDiag(tunIPv4 string, snap *TunDiagSnapshot) {
 			parseDarwinScutilProxy(string(out), &sysProxy)
 		}
 	}()
+	tunIf := snap.TunInterfaceName
 	go func() {
 		defer wg.Done()
 		if out4, err := runDiagCmd(2*time.Second, "/usr/sbin/netstat", "-rn", "-f", "inet"); err == nil {
 			for _, line := range strings.Split(string(out4), "\n") {
 				trimmed := strings.TrimSpace(line)
-				if isFakeDNSRouteLine(trimmed) {
+				if darwinRouteCoversFakeDNS(trimmed, tunIf) {
 					fakePresent = true
 				}
 				if isKeyIPv4RouteLine(trimmed, tunIPv4) && len(routes4) < 24 {
