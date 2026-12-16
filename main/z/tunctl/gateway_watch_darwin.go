@@ -189,6 +189,7 @@ func reconcileGateway(gen uint64) {
 			notifyAnomalyOnce(anomalyBypassRefresh, "绕行下一跳没有改到当前网关")
 			return
 		}
+		defaultManager.resetDynamicBypassHosts()
 		clearAnomaly(anomalyBypassRefresh)
 		if !gatewayWatchCurrent(gen) {
 			return

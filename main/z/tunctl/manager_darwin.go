@@ -401,8 +401,20 @@ func (m *Manager) ensureBypassHost(host string) {
 	m.mu.Unlock()
 	// IPC 不持锁，避免出站 dial 堵住 Suspend/ApplyRoutes。
 	if needAdd {
-		_ = m.client.AddBypassHost(host)
+		if err := m.client.AddBypassHost(host); err != nil {
+			m.mu.Lock()
+			delete(m.dynamicBypassHosts, host)
+			m.mu.Unlock()
+		}
 	}
+}
+
+// resetDynamicBypassHosts 在网关切换刷新绕行后清空客户端动态绕行去重表，
+// 与 Helper 侧 refreshBypassGateway() 清空旧网关动态绕行保持一致。
+func (m *Manager) resetDynamicBypassHosts() {
+	m.mu.Lock()
+	m.dynamicBypassHosts = nil
+	m.mu.Unlock()
 }
 
 func (m *Manager) applyBypassLocked() error {
