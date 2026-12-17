@@ -345,7 +345,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 				}
 				isIPQuery, domain, id, qType := parseIPQuery(b.Bytes())
 				if isIPQuery || h.nonIPQuery != "drop" {
-					if domain, err := strmatcher.ToDomain(domain); err == nil {
+					if domain, err := strmatcher.ToDNSName(domain); err == nil {
 						go h.handleIPQuery(id, qType, domain, writer)
 					} else {
 						h.handleDNSError(id, dnsmessage.RCodeFormatError, writer)

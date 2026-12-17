@@ -230,7 +230,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				content.Protocol = result.Protocol()
 			}
 			if err == nil && shouldOverride(result, sniffingRequest.OverrideDestinationForProtocol) {
-				if domain, err := strmatcher.ToDomain(result.Domain()); err == nil {
+				if domain, err := strmatcher.ToDNSName(result.Domain()); err == nil {
 					newError("sniffed domain: ", domain, " for ", destination).WriteToLog(session.ExportIDToError(ctx))
 					destination.Address = net.ParseAddress(domain)
 					ob.Target = destination

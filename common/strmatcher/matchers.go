@@ -155,6 +155,16 @@ func (t Type) NewDomainPattern(pattern string) (Matcher, error) {
 //     * Hyphens(-) and Periods(.)
 //  2. If any non-ASCII characters, domain are converted from Internationalized domain name to Punycode.
 func ToDomain(pattern string) (string, error) {
+	return normalizeDomain(pattern, false)
+}
+
+// ToDNSName converts an incoming DNS query or SNI host name to lower-cased ASCII,
+// allowing RFC 2181 underscores ('_') in DNS labels (e.g. blk_xxx.larksuitepkg.com, _dmarc.*).
+func ToDNSName(pattern string) (string, error) {
+	return normalizeDomain(pattern, true)
+}
+
+func normalizeDomain(pattern string, allowUnderscore bool) (string, error) {
 	for {
 		isASCII, hasUpper := true, false
 		for i := 0; i < len(pattern); i++ {
@@ -170,6 +180,7 @@ func ToDomain(pattern string) (string, error) {
 			case '0' <= c && c <= '9':
 			case c == '-':
 			case c == '.':
+			case allowUnderscore && c == '_':
 			default:
 				return "", errors.New("pattern string does not conform to Letter-Digit-Hyphen (LDH) subset")
 			}

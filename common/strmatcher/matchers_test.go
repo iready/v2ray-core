@@ -147,3 +147,17 @@ func TestToDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestToDNSNameAllowsUnderscore(t *testing.T) {
+	got, err := ToDNSName("Blk_640017963d808005a21a6445.larksuitepkg.com.")
+	if err != nil {
+		t.Fatalf("ToDNSName unexpected error: %v", err)
+	}
+	want := "blk_640017963d808005a21a6445.larksuitepkg.com."
+	if got != want {
+		t.Fatalf("ToDNSName = %q, want %q", got, want)
+	}
+	if _, err := ToDNSName("bad name.com"); err == nil {
+		t.Fatal("expected space in DNS name to fail")
+	}
+}
