@@ -63,13 +63,17 @@ func isExternalVPNIfaceName(name string) bool {
 	return false
 }
 
-// detectExternalVPNIface 检测是否存在除本机 ownIfName 以外的活跃 VPN 隧道口（须已 UP 且分配了非链路本地 IPv4，过滤 macOS 自带 IPv6-only utun）。
+// detectExternalVPNIface 检测是否存在除本机 ownIfName 以外且正在接管全局路由（default / /1 / /2）的活跃 VPN 隧道口。
+// 仅推送内网分流网段（Split Tunnel，如 /8、/16、/24）的外部 VPN（如公司内网 OpenVPN）不触发让出，与 v2ray TUN 共存；
+// 抢占全局路由（如 OpenVPN redirect-gateway def1 写入 0/1 + 128.0/1，或其它全局 VPN）时自动让出并在断开后恢复。
 func detectExternalVPNIface(ownIfName string) string {
 	ownIfName = strings.TrimSpace(ownIfName)
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
+	candidates := make(map[string]struct{})
+	var firstCandidate string
 	for _, iface := range ifaces {
 		if iface.Name == ownIfName {
 			continue
@@ -83,7 +87,39 @@ func detectExternalVPNIface(ownIfName string) string {
 		if interfaceIPv4(iface.Name) == "" {
 			continue
 		}
-		return iface.Name
+		candidates[iface.Name] = struct{}{}
+		if firstCandidate == "" {
+			firstCandidate = iface.Name
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	out, err := runDiagCmd(1500*time.Millisecond, "/usr/sbin/netstat", "-rn", "-f", "inet")
+	if err != nil {
+		return firstCandidate
+	}
+	return darwinExternalVPNClaimingGlobalRoute(string(out), candidates)
+}
+
+// darwinExternalVPNClaimingGlobalRoute 解析 macOS `netstat -rn -f inet`，返回抢占了全局路由（default 或前缀长度 <= 2）的外部 VPN 网卡名。
+func darwinExternalVPNClaimingGlobalRoute(netstatOut string, candidates map[string]struct{}) string {
+	for _, line := range strings.Split(netstatOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		netif := fields[3]
+		if _, ok := candidates[netif]; !ok {
+			continue
+		}
+		dest := strings.ToLower(fields[0])
+		if dest == "default" {
+			return netif
+		}
+		if p, ok := parseBSDShortIPv4Prefix(dest); ok && p.Bits() <= 2 {
+			return netif
+		}
 	}
 	return ""
 }
