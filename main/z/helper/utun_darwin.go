@@ -330,20 +330,21 @@ func routeNotInTable(out string) bool {
 	return strings.Contains(out, "not in table")
 }
 
-// upsertDarwinRoute 改下一跳；条目不存在才添加。不先删，避免空窗掉进 TUN。
+// upsertDarwinRoute 先添加；条目已存在才改下一跳。不先删，避免空窗掉进 TUN。
+// 不能先 change：macOS 对不存在的 -host 做 change 会按最长前缀命中 utun 的 /2 劫持路由并把它改到物理网卡，国内直连全断。
 func upsertDarwinRoute(changeArgs, addArgs []string) error {
-	out, err := exec.Command("/sbin/route", changeArgs...).CombinedOutput()
+	out, err := exec.Command("/sbin/route", addArgs...).CombinedOutput()
 	if err == nil {
 		return nil
 	}
-	if !routeNotInTable(string(out)) {
-		return fmt.Errorf("%s: %w (%s)", changeArgs[0], err, strings.TrimSpace(string(out)))
+	if !strings.Contains(string(out), "File exists") {
+		return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
 	}
-	out, err = exec.Command("/sbin/route", addArgs...).CombinedOutput()
-	if err == nil || strings.Contains(string(out), "File exists") {
+	out, err = exec.Command("/sbin/route", changeArgs...).CombinedOutput()
+	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
+	return fmt.Errorf("%s: %w (%s)", changeArgs[0], err, strings.TrimSpace(string(out)))
 }
 
 func routeArgsWithSrc(args []string, src string) []string {
