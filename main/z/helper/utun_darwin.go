@@ -235,7 +235,7 @@ func applyDarwinBypassHosts(hosts []string) error {
 	if len(hosts) == 0 {
 		return nil
 	}
-	gateway, err := darwinDefaultGateway()
+	gateway, src, err := darwinDefaultEndpoint()
 	if err != nil {
 		return err
 	}
@@ -245,12 +245,12 @@ func applyDarwinBypassHosts(hosts []string) error {
 			continue
 		}
 		// 必须用默认网关，不能用 -interface en0；否则 macOS 会给公网 IP 写 permanent ARP 到本机 MAC。
-		cmd := exec.Command("/sbin/route", darwinBypassHostRouteArgs(host, gateway)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "File exists") {
-				continue
-			}
-			return fmt.Errorf("bypass route %s: %w (%s)", host, err, strings.TrimSpace(string(out)))
+		// 用 upsert（先 change 后 add），避免旧网关残留条目触发 File exists 被静默忽略。
+		if err := upsertDarwinRoute(
+			routeArgsWithSrc(darwinBypassHostChangeArgs(host, gateway), src),
+			routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src),
+		); err != nil {
+			return fmt.Errorf("bypass route %s: %w", host, err)
 		}
 	}
 	return nil
@@ -459,7 +459,7 @@ func (s *Server) refreshBypassGateway() error {
 		return err
 	}
 	if len(oldDynamic) > 0 {
-		go removeDarwinBypassHostsWithGateway(oldDynamic, oldGw)
+		go s.cleanupStaleDynamicBypassHosts(oldDynamic, oldGw)
 	}
 	s.mu.Lock()
 	s.bypassGateway = gateway
@@ -467,6 +467,26 @@ func (s *Server) refreshBypassGateway() error {
 	s.mu.Unlock()
 	log.Printf("绕行 %s src %s", gateway, src)
 	return nil
+}
+
+// cleanupStaleDynamicBypassHosts 清理切换网关前遗留的动态绕行路由；
+// 跳过已被新网关重新加入 s.bypassHostSet / s.dynamicBypassHosts 的主机，避免误删新路由。
+func (s *Server) cleanupStaleDynamicBypassHosts(hosts []string, oldGateway string) {
+	oldGateway = strings.TrimSpace(oldGateway)
+	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		s.mu.Lock()
+		_, inStatic := s.bypassHostSet[host]
+		_, inDynamic := s.dynamicBypassHosts[host]
+		s.mu.Unlock()
+		if inStatic || inDynamic {
+			continue
+		}
+		removeDarwinBypassHostsWithGateway([]string{host}, oldGateway)
+	}
 }
 
 func clearDarwinHostARP(host string) {

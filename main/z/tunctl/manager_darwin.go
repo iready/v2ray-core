@@ -385,6 +385,10 @@ func (m *Manager) ensureBypassHost(host string) {
 		return
 	}
 	m.mu.Lock()
+	if !m.active || m.ifName == "" || !m.bypassApplied {
+		m.mu.Unlock()
+		return
+	}
 	if _, ok := m.bypassHostSet[host]; ok {
 		m.mu.Unlock()
 		return
@@ -397,15 +401,12 @@ func (m *Manager) ensureBypassHost(host string) {
 		m.dynamicBypassHosts = make(map[string]struct{}, 64)
 	}
 	m.dynamicBypassHosts[host] = struct{}{}
-	needAdd := m.active && m.ifName != "" && m.bypassApplied
 	m.mu.Unlock()
 	// IPC 不持锁，避免出站 dial 堵住 Suspend/ApplyRoutes。
-	if needAdd {
-		if err := m.client.AddBypassHost(host); err != nil {
-			m.mu.Lock()
-			delete(m.dynamicBypassHosts, host)
-			m.mu.Unlock()
-		}
+	if err := m.client.AddBypassHost(host); err != nil {
+		m.mu.Lock()
+		delete(m.dynamicBypassHosts, host)
+		m.mu.Unlock()
 	}
 }
 
