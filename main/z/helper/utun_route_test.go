@@ -3,6 +3,7 @@
 package helper
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -64,4 +65,57 @@ destination: default
 	if got := parseDarwinRouteGetInterface(sample); got != "utun4" {
 		t.Fatalf("got %q want utun4", got)
 	}
+}
+
+func TestUpsertDarwinRouteWithRunner(t *testing.T) {
+	delArgs := []string{"-n", "delete", "-host", "1.2.3.4"}
+	addArgs := []string{"-n", "add", "-ifa", "10.0.0.8", "-host", "1.2.3.4", "10.0.0.1"}
+
+	t.Run("first add succeeds", func(t *testing.T) {
+		var calls []string
+		err := upsertDarwinRouteWithRunner(delArgs, addArgs, func(args []string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(calls) != 1 || calls[0] != strings.Join(addArgs, " ") {
+			t.Fatalf("unexpected calls: %v", calls)
+		}
+	})
+
+	t.Run("file exists deletes then re-adds", func(t *testing.T) {
+		var calls []string
+		err := upsertDarwinRouteWithRunner(delArgs, addArgs, func(args []string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			if len(calls) == 1 {
+				return []byte("route: writing to routing socket: File exists\n"), errors.New("exit status 1")
+			}
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 calls, got %d: %v", len(calls), calls)
+		}
+		if calls[0] != strings.Join(addArgs, " ") || calls[1] != strings.Join(delArgs, " ") || calls[2] != strings.Join(addArgs, " ") {
+			t.Fatalf("unexpected call order: %v", calls)
+		}
+	})
+
+	t.Run("non-exists error returns immediately without delete", func(t *testing.T) {
+		var calls []string
+		err := upsertDarwinRouteWithRunner(delArgs, addArgs, func(args []string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			return []byte("route: writing to routing socket: Network is unreachable\n"), errors.New("exit status 1")
+		})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 call without delete, got %d: %v", len(calls), calls)
+		}
+	})
 }

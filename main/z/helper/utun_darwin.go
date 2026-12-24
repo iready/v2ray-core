@@ -245,9 +245,9 @@ func applyDarwinBypassHosts(hosts []string) error {
 			continue
 		}
 		// 必须用默认网关，不能用 -interface en0；否则 macOS 会给公网 IP 写 permanent ARP 到本机 MAC。
-		// 用 upsert（先 change 后 add），避免旧网关残留条目触发 File exists 被静默忽略。
+		// 用 upsert（先 add，遇 File exists 再 delete+add 重建），避免旧网关或旧源 IP 残留。
 		if err := upsertDarwinRoute(
-			routeArgsWithSrc(darwinBypassHostChangeArgs(host, gateway), src),
+			darwinBypassHostDeleteArgs(host),
 			routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src),
 		); err != nil {
 			return fmt.Errorf("bypass route %s: %w", host, err)
@@ -314,37 +314,48 @@ func darwinBypassHostRouteArgs(host, gateway string) []string {
 	return []string{"-n", "add", "-host", host, gateway}
 }
 
-func darwinBypassHostChangeArgs(host, gateway string) []string {
-	return []string{"-n", "change", "-host", host, gateway}
+func darwinBypassHostDeleteArgs(host string) []string {
+	return []string{"-n", "delete", "-host", host}
 }
 
 func darwinBypassNetworkRouteArgs(ip, mask, gateway string) []string {
 	return []string{"-n", "add", "-net", ip, "-netmask", mask, gateway}
 }
 
-func darwinBypassNetworkChangeArgs(ip, mask, gateway string) []string {
-	return []string{"-n", "change", "-net", ip, "-netmask", mask, gateway}
+func darwinBypassNetworkDeleteArgs(ip, mask string) []string {
+	return []string{"-n", "delete", "-net", ip, "-netmask", mask}
 }
 
 func routeNotInTable(out string) bool {
 	return strings.Contains(out, "not in table")
 }
 
-// upsertDarwinRoute 先添加；条目已存在才改下一跳。不先删，避免空窗掉进 TUN。
-// 不能先 change：macOS 对不存在的 -host 做 change 会按最长前缀命中 utun 的 /2 劫持路由并把它改到物理网卡，国内直连全断。
-func upsertDarwinRoute(changeArgs, addArgs []string) error {
-	out, err := exec.Command("/sbin/route", addArgs...).CombinedOutput()
+// upsertDarwinRoute 先添加；条目已存在（File exists）时先精确删除旧条目再重新添加。
+// 不能先 change（macOS 对不存在的 -host 做 change 会改写 utun 的 /2 路由），
+// 也不能在 File exists 后用 change：macOS XNU 的 RTM_CHANGE 在同网卡换 IP 后会残留旧 rt_ifa，
+// 导致 wire/DNS 拨号持续报 connect: can't assign requested address。
+func upsertDarwinRoute(deleteArgs, addArgs []string) error {
+	return upsertDarwinRouteWithRunner(deleteArgs, addArgs, func(args []string) ([]byte, error) {
+		return exec.Command("/sbin/route", args...).CombinedOutput()
+	})
+}
+
+func upsertDarwinRouteWithRunner(deleteArgs, addArgs []string, run func([]string) ([]byte, error)) error {
+	out, err := run(addArgs)
 	if err == nil {
 		return nil
 	}
 	if !strings.Contains(string(out), "File exists") {
 		return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
 	}
-	out, err = exec.Command("/sbin/route", changeArgs...).CombinedOutput()
-	if err == nil {
+	if delOut, delErr := run(deleteArgs); delErr != nil && !routeNotInTable(string(delOut)) {
+		return fmt.Errorf("delete before re-add: %w (%s)", delErr, strings.TrimSpace(string(delOut)))
+	}
+	out, err = run(addArgs)
+	if err == nil || strings.Contains(string(out), "File exists") {
 		return nil
 	}
-	return fmt.Errorf("%s: %w (%s)", changeArgs[0], err, strings.TrimSpace(string(out)))
+	return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
 }
 
 func routeArgsWithSrc(args []string, src string) []string {
@@ -365,7 +376,7 @@ func retargetDarwinBypass(hosts, cidrs []string, gateway, src string) error {
 			continue
 		}
 		if err := upsertDarwinRoute(
-			routeArgsWithSrc(darwinBypassHostChangeArgs(host, gateway), src),
+			darwinBypassHostDeleteArgs(host),
 			routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src),
 		); err != nil {
 			return fmt.Errorf("bypass route %s: %w", host, err)
@@ -381,7 +392,7 @@ func retargetDarwinBypass(hosts, cidrs []string, gateway, src string) error {
 			continue
 		}
 		if err := upsertDarwinRoute(
-			routeArgsWithSrc(darwinBypassNetworkChangeArgs(ip, mask, gateway), src),
+			darwinBypassNetworkDeleteArgs(ip, mask),
 			routeArgsWithSrc(darwinBypassNetworkRouteArgs(ip, mask, gateway), src),
 		); err != nil {
 			return fmt.Errorf("bypass net %s: %w", cidr, err)
