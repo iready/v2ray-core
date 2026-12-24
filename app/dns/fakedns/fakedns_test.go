@@ -26,6 +26,18 @@ func TestFakeDnsHolderCreateMapping(t *testing.T) {
 	assert.Equal(t, "198.18.0.1", addr[0].IP().String())
 }
 
+func TestFakeDnsHolderQueryAfterClose(t *testing.T) {
+	fkdns, err := NewFakeDNSHolder()
+	common.Must(err)
+	addr := fkdns.GetFakeIPForDomain("fakednstest.v2fly.org")
+	common.Must(fkdns.Close())
+
+	assert.Empty(t, fkdns.GetFakeIPForDomain3("fakednstest2.v2fly.org", true, false))
+	assert.Empty(t, fkdns.GetFakeIPForDomain("fakednstest2.v2fly.org"))
+	assert.False(t, fkdns.IsIPInIPPool(addr[0]))
+	assert.Empty(t, fkdns.GetDomainFromFakeDNS(addr[0]))
+}
+
 func TestFakeDnsHolderCreateMappingMany(t *testing.T) {
 	fkdns, err := NewFakeDNSHolder()
 	common.Must(err)
