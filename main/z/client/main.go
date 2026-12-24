@@ -221,10 +221,27 @@ func main() {
 
 	if file, loadErr := adminStore.RVStore().Load(); loadErr == nil {
 		if pid, port, ok := localadmin.ExistingInstance(file.Runtime, *adminPort); ok {
-			msg := fmt.Sprintf("已有实例 PID=%d · 后台 http://127.0.0.1:%d\n本进程退出，请先关掉旧进程再启动", pid, port)
-			log.Print(msg)
-			notify.Info("Rocket 已在运行", msg)
-			return
+			if !regService.ManagedByLaunchAgent() {
+				msg := fmt.Sprintf("已有实例 PID=%d · 后台 http://127.0.0.1:%d\n本进程退出，请先关掉旧进程再启动", pid, port)
+				log.Print(msg)
+				notify.Info("Rocket 已在运行", msg)
+				return
+			}
+			// KeepAlive 会在退出后 10s 再拉起，直接退出就是每 10s 一条通知；在这里等旧实例退出后接管。
+			log.Printf("已有实例 PID=%d · 后台 http://127.0.0.1:%d，等待其退出后接管", pid, port)
+			for ok {
+				select {
+				case reason := <-rt.exitRequested:
+					log.Printf("phase=shutdown reason=%q result=before_start", reason)
+					return
+				case <-time.After(2 * time.Second):
+				}
+				file, loadErr = adminStore.RVStore().Load()
+				if loadErr != nil {
+					break
+				}
+				_, _, ok = localadmin.ExistingInstance(file.Runtime, *adminPort)
+			}
 		}
 	}
 

@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-const launchAgentLabelPrefix = "rocket."
-
 func launchAgentLabel(execPath string) string {
 	return launchAgentLabelPrefix + filepath.Base(execPath)
 }
