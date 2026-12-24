@@ -36,12 +36,13 @@ type Runtime struct {
 
 // AgentFile ~/.rv/agent.json 完整结构。
 type AgentFile struct {
-	Connection Connection  `json:"connection"`
-	Tun        TunProfile  `json:"tun,omitempty"`
-	LogProfile LogProfile  `json:"log_profile,omitempty"`
-	Mitm       MitmProfile `json:"mitm,omitempty"`
-	Cache      V2Cache     `json:"cache,omitempty"`
-	Runtime    Runtime     `json:"runtime,omitempty"`
+	Connection Connection     `json:"connection"`
+	Tun        TunProfile     `json:"tun,omitempty"`
+	LogProfile LogProfile     `json:"log_profile,omitempty"`
+	Mitm       MitmProfile    `json:"mitm,omitempty"`
+	SiriLLM    SiriLLMProfile `json:"siri_llm,omitempty"`
+	Cache      V2Cache        `json:"cache,omitempty"`
+	Runtime    Runtime        `json:"runtime,omitempty"`
 }
 
 // Store 读写 ~/.rv/agent.json。
@@ -110,6 +111,7 @@ func (s *Store) loadLocked() (*AgentFile, error) {
 	file.Tun = normalizeTunProfile(file.Tun)
 	file.LogProfile = normalizeLogProfile(file.LogProfile)
 	file.Mitm = normalizeMitmProfile(file.Mitm)
+	file.SiriLLM = normalizeSiriLLMProfile(file.SiriLLM)
 	return &file, nil
 }
 
@@ -242,6 +244,25 @@ func (s *Store) SaveMitmProfile(profile MitmProfile) error {
 		return err
 	}
 	file.Mitm = normalizeMitmProfile(profile)
+	return s.saveLocked(file)
+}
+
+func (s *Store) LoadSiriLLMProfile() (SiriLLMProfile, error) {
+	file, err := s.Load()
+	if err != nil {
+		return DefaultSiriLLMProfile(), err
+	}
+	return file.SiriLLM, nil
+}
+
+func (s *Store) SaveSiriLLMProfile(profile SiriLLMProfile) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	file.SiriLLM = normalizeSiriLLMProfile(profile)
 	return s.saveLocked(file)
 }
 

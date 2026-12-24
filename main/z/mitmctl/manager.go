@@ -11,8 +11,10 @@ import (
 	"sync"
 
 	gocert "github.com/lqqyt2423/go-mitmproxy/cert"
+	coredns "github.com/v2fly/v2ray-core/v5/app/dns"
 	"github.com/v2fly/v2ray-core/v5/app/proxyman/outbound"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
+	"github.com/v2fly/v2ray-core/v5/main/z/sirillm"
 )
 
 // Status 出口抓包运行态。
@@ -121,7 +123,16 @@ func (m *Manager) Apply(profile rvstore.MitmProfile) error {
 	m.profile = profile
 	m.lastErr = ""
 
-	if !profile.Enabled || len(profile.OutboundTags) == 0 {
+	wantGeneral := profile.Enabled && len(profile.OutboundTags) > 0
+	wantSiri := sirillm.Default().Enabled()
+	if wantSiri {
+		coredns.SetBypassDomainExcluder(func(domain string) bool {
+			return sirillm.Default().Enabled() && sirillm.IsSiriHost(strings.TrimSuffix(domain, "."))
+		})
+	} else {
+		coredns.SetBypassDomainExcluder(nil)
+	}
+	if !wantGeneral && !wantSiri {
 		m.mu.Unlock()
 		return nil
 	}
@@ -141,6 +152,7 @@ func (m *Manager) Apply(profile rvstore.MitmProfile) error {
 		reporter.EnqueueFlow(f)
 	})
 	tap := NewEgressTapEngine(profile, ca, flows, mapRemote, rewriter, recorder, reporter)
+	tap.SetSiriLLM(sirillm.Default())
 	m.reportAddon = reporter
 	m.egressTap = tap
 	m.running = tap.Active()
@@ -150,6 +162,12 @@ func (m *Manager) Apply(profile rvstore.MitmProfile) error {
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+// ApplySiriLLM 更新 Siri 大模型配置并同步启停透明出口劫持。
+func (m *Manager) ApplySiriLLM(profile rvstore.SiriLLMProfile) error {
+	sirillm.Default().Apply(profile)
+	return m.Apply(m.Profile())
 }
 
 func (m *Manager) Stop() error {

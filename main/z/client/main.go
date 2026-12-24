@@ -26,6 +26,7 @@ import (
 	"github.com/v2fly/v2ray-core/v5/main/z/regService"
 	"github.com/v2fly/v2ray-core/v5/main/z/rocket"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
+	"github.com/v2fly/v2ray-core/v5/main/z/sirillm"
 	"github.com/v2fly/v2ray-core/v5/main/z/tunctl"
 	"github.com/v2fly/v2ray-core/v5/main/z/wire"
 )
@@ -260,6 +261,13 @@ func main() {
 			}
 		}()
 		if file, err := adminStore.RVStore().Load(); err == nil {
+			sirillm.Default().SetSaveCallback(func(p rvstore.SiriLLMProfile) error {
+				if err := adminStore.RVStore().SaveSiriLLMProfile(p); err != nil {
+					return err
+				}
+				return mitmctl.Default().ApplySiriLLM(p)
+			})
+			sirillm.Default().Apply(file.SiriLLM)
 			if err := mitmctl.Default().Apply(file.Mitm); err != nil {
 				log.Printf("MITM 启动失败: %v", err)
 			}

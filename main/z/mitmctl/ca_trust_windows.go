@@ -61,3 +61,7 @@ func runHiddenCertutil(args ...string) (string, error) {
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
+
+func checkSystemCATrust(_ *x509.Certificate, sha1Hex, _ string) (bool, string) {
+	return certutilVerifyStore(false, sha1Hex), ""
+}
