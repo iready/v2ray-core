@@ -446,6 +446,7 @@ func (s *Server) refreshBypassGateway() error {
 	if err != nil {
 		return err
 	}
+	s.pruneDeadBypassHosts()
 	s.mu.Lock()
 	same := gateway == s.bypassGateway && (src == "" || src == s.bypassSrc)
 	hosts := append([]string(nil), s.bypassHosts...)
@@ -479,6 +480,21 @@ func (s *Server) refreshBypassGateway() error {
 	s.mu.Unlock()
 	log.Printf("绕行 %s src %s", gateway, src)
 	return nil
+}
+
+// pruneDeadBypassHosts 删除源地址已失效的绕行；静态绕行随后由补装/改网关按当前网络重建，
+// 动态绕行移出内存表，下次直连时按当前网络重新添加。
+func (s *Server) pruneDeadBypassHosts() {
+	dead := pruneDeadDarwinBypassHosts()
+	if len(dead) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, host := range dead {
+		delete(s.dynamicBypassHosts, host)
+	}
+	s.mu.Unlock()
+	log.Printf("清理源地址已失效的绕行路由 %d 条", len(dead))
 }
 
 // cleanupStaleDynamicBypassHosts 清理切换网关前遗留的动态绕行路由；

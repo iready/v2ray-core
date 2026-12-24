@@ -154,6 +154,7 @@ func (s *Server) dispatch(conn *net.UnixConn, peer *net.UnixAddr, line string) {
 		removeDarwinBypassHosts(oldHosts)
 		removeDarwinBypassHosts(oldDynamic)
 		removeDarwinBypassNetworks(oldNetworks)
+		s.pruneDeadBypassHosts()
 		// helper 重启后内存为空，但系统里可能残留旧绕行；添加前先删目标条目。
 		removeDarwinBypassHosts(hosts)
 		removeDarwinBypassNetworks(networks)

@@ -19,6 +19,7 @@ type darwinRoute struct {
 	Ifa     netip.Addr
 	Iface   string
 	Scoped  bool
+	Static  bool
 }
 
 var errNoDarwinDefaultRoute = errors.New("default gateway not found")
@@ -72,6 +73,7 @@ func parseDarwinRoutes(msgs []route.Message, ifNames map[int]string) []darwinRou
 			Dst:    netip.PrefixFrom(netip.AddrFrom4(dst.IP), bits).Masked(),
 			Iface:  ifNames[rm.Index],
 			Scoped: rm.Flags&unix.RTF_IFSCOPE != 0,
+			Static: rm.Flags&unix.RTF_STATIC != 0,
 		}
 		if gw, ok := rm.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr); ok && rm.Flags&unix.RTF_GATEWAY != 0 {
 			r.Gateway = netip.AddrFrom4(gw.IP)
@@ -151,6 +153,49 @@ func darwinRouteCurrent(routes []darwinRoute, dst, gateway, src string) bool {
 		return false
 	}
 	return src == "" || !r.Ifa.IsValid() || r.Ifa.String() == src
+}
+
+// deadDarwinHostRoutes 找出源地址已不在任何网卡上的静态 host 网关路由。
+// 这类条目连接必然报 can't assign requested address；helper 重启或动态表清空后它们不在内存里，
+// 切网时不会被改到新网关，只能按路由表本身识别。
+func deadDarwinHostRoutes(routes []darwinRoute, local map[netip.Addr]bool) []string {
+	var dead []string
+	for _, r := range routes {
+		if r.Scoped || !r.Static || r.Dst.Bits() != 32 || !r.Gateway.IsValid() || !r.Ifa.IsValid() || local[r.Ifa] {
+			continue
+		}
+		dead = append(dead, r.Dst.Addr().String())
+	}
+	return dead
+}
+
+// pruneDeadDarwinBypassHosts 删除源地址已失效的 host 绕行路由，返回被删的主机。
+func pruneDeadDarwinBypassHosts() []string {
+	routes, err := fetchDarwinRoutes()
+	if err != nil {
+		return nil
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	local := make(map[netip.Addr]bool, len(addrs))
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP.To4()); ok && !ip.IsLoopback() {
+				local[ip] = true
+			}
+		}
+	}
+	// 断网或 DHCP 续租的空窗期本机没有地址，此时所有绕行都会被判失效，等拿到地址再清。
+	if len(local) == 0 {
+		return nil
+	}
+	dead := deadDarwinHostRoutes(routes, local)
+	for _, host := range dead {
+		_, _ = runDarwinRoute("-n", "delete", "-host", host)
+	}
+	return dead
 }
 
 type tunRouteAction int

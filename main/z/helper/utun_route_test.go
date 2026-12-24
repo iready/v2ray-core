@@ -90,6 +90,29 @@ func TestParseDarwinRoutes(t *testing.T) {
 	}
 }
 
+func TestDeadDarwinHostRoutes(t *testing.T) {
+	cur, old := netip.MustParseAddr("192.168.1.7"), netip.MustParseAddr("10.198.164.85")
+	host := func(dst string, ifa netip.Addr, mod func(*darwinRoute)) darwinRoute {
+		r := darwinRoute{Dst: netip.MustParsePrefix(dst + "/32"), Gateway: netip.MustParseAddr("10.0.0.1"), Ifa: ifa, Iface: "en0", Static: true}
+		if mod != nil {
+			mod(&r)
+		}
+		return r
+	}
+	routes := []darwinRoute{
+		host("1.1.1.1", cur, nil),
+		host("2.2.2.2", old, nil),
+		host("3.3.3.3", old, func(r *darwinRoute) { r.Scoped = true }),
+		host("4.4.4.4", old, func(r *darwinRoute) { r.Static = false }),
+		host("5.5.5.5", old, func(r *darwinRoute) { r.Gateway = netip.Addr{} }),
+		{Dst: netip.MustParsePrefix("6.6.0.0/16"), Gateway: netip.MustParseAddr("10.0.0.1"), Ifa: old, Static: true},
+	}
+	got := deadDarwinHostRoutes(routes, map[netip.Addr]bool{cur: true})
+	if strings.Join(got, ",") != "2.2.2.2" {
+		t.Fatalf("got %v, want only 2.2.2.2", got)
+	}
+}
+
 func TestPlanDarwinTUNRoute(t *testing.T) {
 	dst := netip.MustParsePrefix("64.0.0.0/2")
 	at := func(iface string) []darwinRoute {
