@@ -3,6 +3,7 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -163,47 +164,11 @@ func isDarwinVirtualIface(name string) bool {
 	return false
 }
 
-func parseDarwinPhysicalDefaultFromNetstat(out string) (gateway, iface string) {
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[0] != "default" {
-			continue
-		}
-		gw := fields[1]
-		netif := fields[3]
-		if !isRouteIPv4(gw) || isDarwinVirtualIface(netif) {
-			continue
-		}
-		return gw, netif
-	}
-	return "", ""
-}
-
 // darwinDefaultEndpoint 默认物理网关，以及该网卡当前的 IPv4。DHCP 换地址时网关字符串可以不变。
-// 若外部 VPN 临时接管 default（指向 utun / link#），回退扫描 netstat 取物理网卡默认路由。
 func darwinDefaultEndpoint() (gateway, src string, err error) {
-	if out, rerr := exec.Command("/sbin/route", "-n", "get", "default").Output(); rerr == nil {
-		var gw, iface string
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			switch {
-			case strings.HasPrefix(line, "gateway:"):
-				gw = strings.TrimSpace(strings.TrimPrefix(line, "gateway:"))
-			case strings.HasPrefix(line, "interface:"):
-				iface = strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
-			}
-		}
-		if isRouteIPv4(gw) && iface != "" && !isDarwinVirtualIface(iface) {
-			return gw, interfaceIPv4(iface), nil
-		}
-	}
-	out, err := exec.Command("/usr/sbin/netstat", "-rn", "-f", "inet").Output()
+	gw, iface, err := DarwinDefaultPhysicalRoute(isDarwinVirtualIface)
 	if err != nil {
 		return "", "", err
-	}
-	gw, iface := parseDarwinPhysicalDefaultFromNetstat(string(out))
-	if gw == "" || iface == "" {
-		return "", "", fmt.Errorf("default gateway not found")
 	}
 	return gw, interfaceIPv4(iface), nil
 }
@@ -239,9 +204,10 @@ func applyDarwinBypassHosts(hosts []string) error {
 	if err != nil {
 		return err
 	}
+	routes, _ := fetchDarwinRoutes()
 	for _, host := range hosts {
 		host = strings.TrimSpace(host)
-		if !isRouteIPv4(host) {
+		if !isRouteIPv4(host) || darwinRouteCurrent(routes, host, gateway, src) {
 			continue
 		}
 		// 必须用默认网关，不能用 -interface en0；否则 macOS 会给公网 IP 写 permanent ARP 到本机 MAC。
@@ -273,12 +239,11 @@ func applyDarwinBypassNetworks(cidrs []string) error {
 		if mask == "" {
 			continue
 		}
-		cmd := exec.Command("/sbin/route", darwinBypassNetworkRouteArgs(ip, mask, gateway)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "File exists") {
+		if out, err := runDarwinRoute(darwinBypassNetworkRouteArgs(ip, mask, gateway)...); err != nil {
+			if routeExists(out) {
 				continue
 			}
-			return fmt.Errorf("bypass net %s: %w (%s)", cidr, err, strings.TrimSpace(string(out)))
+			return fmt.Errorf("bypass net %s: %w", cidr, err)
 		}
 	}
 	return nil
@@ -342,20 +307,44 @@ func upsertDarwinRoute(deleteArgs, addArgs []string) error {
 
 func upsertDarwinRouteWithRunner(deleteArgs, addArgs []string, run func([]string) ([]byte, error)) error {
 	out, err := run(addArgs)
-	if err == nil {
+	if err = darwinRouteErr(out, err); err == nil {
 		return nil
 	}
-	if !strings.Contains(string(out), "File exists") {
-		return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
+	if !routeExists(string(out)) {
+		return fmt.Errorf("%s: %w", addArgs[0], err)
 	}
-	if delOut, delErr := run(deleteArgs); delErr != nil && !routeNotInTable(string(delOut)) {
-		return fmt.Errorf("delete before re-add: %w (%s)", delErr, strings.TrimSpace(string(delOut)))
+	delOut, delErr := run(deleteArgs)
+	if delErr = darwinRouteErr(delOut, delErr); delErr != nil && !routeNotInTable(string(delOut)) {
+		return fmt.Errorf("delete before re-add: %w", delErr)
 	}
 	out, err = run(addArgs)
-	if err == nil || strings.Contains(string(out), "File exists") {
+	if err = darwinRouteErr(out, err); err == nil || routeExists(string(out)) {
 		return nil
 	}
-	return fmt.Errorf("%s: %w (%s)", addArgs[0], err, strings.TrimSpace(string(out)))
+	return fmt.Errorf("%s: %w", addArgs[0], err)
+}
+
+// runDarwinRoute 执行 /sbin/route，返回去掉首尾空白的输出。
+func runDarwinRoute(args ...string) (string, error) {
+	out, err := exec.Command("/sbin/route", args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), darwinRouteErr(out, err)
+}
+
+// darwinRouteErr 判定 /sbin/route 是否失败：macOS 写路由失败（File exists、not in table 等）时退出码仍为 0，
+// 只会在输出里打印 "writing to routing socket"，不能只看退出码。
+func darwinRouteErr(out []byte, err error) error {
+	text := strings.TrimSpace(string(out))
+	if err != nil {
+		return fmt.Errorf("%w (%s)", err, text)
+	}
+	if strings.Contains(text, "routing socket") {
+		return errors.New(text)
+	}
+	return nil
+}
+
+func routeExists(out string) bool {
+	return strings.Contains(out, "File exists")
 }
 
 func routeArgsWithSrc(args []string, src string) []string {
@@ -370,9 +359,10 @@ func routeArgsWithSrc(args []string, src string) []string {
 }
 
 func retargetDarwinBypass(hosts, cidrs []string, gateway, src string) error {
+	routes, _ := fetchDarwinRoutes()
 	for _, host := range hosts {
 		host = strings.TrimSpace(host)
-		if !isRouteIPv4(host) {
+		if !isRouteIPv4(host) || darwinRouteCurrent(routes, host, gateway, src) {
 			continue
 		}
 		if err := upsertDarwinRoute(
@@ -388,7 +378,7 @@ func retargetDarwinBypass(hosts, cidrs []string, gateway, src string) error {
 			continue
 		}
 		mask := cidrMask(prefix)
-		if mask == "" {
+		if mask == "" || darwinRouteCurrent(routes, cidr, gateway, src) {
 			continue
 		}
 		if err := upsertDarwinRoute(
@@ -401,21 +391,32 @@ func retargetDarwinBypass(hosts, cidrs []string, gateway, src string) error {
 	return nil
 }
 
-// ensureDarwinBypassPresent 补装被外部 VPN 断开时删除的绕行条目；已存在的条目遇 File exists 跳过，不抢占活跃 VPN 路由。
+// ensureDarwinBypassPresent 补装被外部 VPN 断开时删除的绕行条目；表里已有的条目跳过，不抢占活跃 VPN 路由。
 func ensureDarwinBypassPresent(hosts, cidrs []string, gateway, src string) (int, error) {
+	routes, err := fetchDarwinRoutes()
+	if err != nil {
+		return 0, err
+	}
+	present := func(dst string) bool {
+		p, ok := parseRoutePrefix(dst)
+		if !ok {
+			return true
+		}
+		_, ok = darwinRouteFor(routes, p)
+		return ok
+	}
 	added := 0
 	for _, host := range hosts {
 		host = strings.TrimSpace(host)
-		if !isRouteIPv4(host) {
+		if !isRouteIPv4(host) || present(host) {
 			continue
 		}
-		args := routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src)
-		out, err := exec.Command("/sbin/route", args...).CombinedOutput()
+		out, err := runDarwinRoute(routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src)...)
 		if err != nil {
-			if strings.Contains(string(out), "File exists") {
+			if routeExists(out) {
 				continue
 			}
-			return added, fmt.Errorf("bypass route %s: %w (%s)", host, err, strings.TrimSpace(string(out)))
+			return added, fmt.Errorf("bypass route %s: %w", host, err)
 		}
 		added++
 	}
@@ -425,16 +426,15 @@ func ensureDarwinBypassPresent(hosts, cidrs []string, gateway, src string) (int,
 			continue
 		}
 		mask := cidrMask(prefix)
-		if mask == "" {
+		if mask == "" || present(cidr) {
 			continue
 		}
-		args := routeArgsWithSrc(darwinBypassNetworkRouteArgs(ip, mask, gateway), src)
-		out, err := exec.Command("/sbin/route", args...).CombinedOutput()
+		out, err := runDarwinRoute(routeArgsWithSrc(darwinBypassNetworkRouteArgs(ip, mask, gateway), src)...)
 		if err != nil {
-			if strings.Contains(string(out), "File exists") {
+			if routeExists(out) {
 				continue
 			}
-			return added, fmt.Errorf("bypass net %s: %w (%s)", cidr, err, strings.TrimSpace(string(out)))
+			return added, fmt.Errorf("bypass net %s: %w", cidr, err)
 		}
 		added++
 	}
@@ -535,7 +535,13 @@ func applyDarwinRoutes(ifName string, routes []string) error {
 	return err
 }
 
+// applyDarwinRoutesCount 补装缺失的 TUN 捕获路由，修复被改写到物理网卡的条目；返回实际写入条数。
+// 被外部 VPN 隧道口占用的条目保持不动。
 func applyDarwinRoutesCount(ifName string, routes []string) (int, error) {
+	table, err := fetchDarwinRoutes()
+	if err != nil {
+		return 0, err
+	}
 	added := 0
 	for _, cidr := range routes {
 		ip, prefix, ok := strings.Cut(cidr, "/")
@@ -543,37 +549,29 @@ func applyDarwinRoutesCount(ifName string, routes []string) (int, error) {
 			continue
 		}
 		mask := cidrMask(prefix)
-		if mask == "" {
+		dst, pok := parseRoutePrefix(cidr)
+		if mask == "" || !pok {
 			continue
 		}
-		cmd := exec.Command("/sbin/route", "-n", "add", "-net", ip, "-netmask", mask, "-interface", ifName)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "File exists") {
+		switch planDarwinTUNRoute(table, dst, ifName) {
+		case tunRouteKeep, tunRouteForeign:
+			continue
+		case tunRouteRepair:
+			old, _ := darwinRouteFor(table, dst)
+			log.Printf("TUN 路由 %s 被改到 %s，删除后重装到 %s", cidr, old.Iface, ifName)
+			if out, err := runDarwinRoute("-n", "delete", "-net", ip, "-netmask", mask); err != nil && !routeNotInTable(out) {
+				return added, fmt.Errorf("route delete %s: %w", cidr, err)
+			}
+		}
+		if out, err := runDarwinRoute("-n", "add", "-net", ip, "-netmask", mask, "-interface", ifName); err != nil {
+			if routeExists(out) {
 				continue
 			}
-			return added, fmt.Errorf("route add %s: %w (%s)", cidr, err, strings.TrimSpace(string(out)))
+			return added, fmt.Errorf("route add %s: %w", cidr, err)
 		}
 		added++
 	}
 	return added, nil
-}
-
-func parseDarwinRouteGetInterface(out string) string {
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "interface:") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
-		}
-	}
-	return ""
-}
-
-func darwinRouteInterfaceForCIDR(cidr string) string {
-	out, err := exec.Command("/sbin/route", "-n", "get", "-net", cidr).Output()
-	if err != nil {
-		return ""
-	}
-	return parseDarwinRouteGetInterface(string(out))
 }
 
 // darwinRoutesOwnedBy 判断当前内核里所有 TUN 捕获路由是否都指向本机 ifName（未被外部 VPN 占用）。
@@ -581,8 +579,13 @@ func darwinRoutesOwnedBy(ifName string, routes []string) bool {
 	if ifName == "" || len(routes) == 0 {
 		return false
 	}
+	table, err := fetchDarwinRoutes()
+	if err != nil {
+		return false
+	}
 	for _, cidr := range routes {
-		if darwinRouteInterfaceForCIDR(cidr) != ifName {
+		dst, ok := parseRoutePrefix(cidr)
+		if !ok || planDarwinTUNRoute(table, dst, ifName) != tunRouteKeep {
 			return false
 		}
 	}

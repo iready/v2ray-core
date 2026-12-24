@@ -4,8 +4,12 @@ package helper
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/route"
+	"golang.org/x/sys/unix"
 )
 
 func TestRouteArgsWithSrc(t *testing.T) {
@@ -38,32 +42,73 @@ func TestIsRouteIPv4(t *testing.T) {
 	}
 }
 
-func TestParseDarwinPhysicalDefaultFromNetstat(t *testing.T) {
-	sample := `Routing tables
+func ribMsg(flags, index int, dst, mask, gw, ifa route.Addr) route.Message {
+	addrs := make([]route.Addr, unix.RTAX_MAX)
+	addrs[unix.RTAX_DST] = dst
+	addrs[unix.RTAX_GATEWAY] = gw
+	addrs[unix.RTAX_NETMASK] = mask
+	addrs[unix.RTAX_IFA] = ifa
+	return &route.RouteMessage{Flags: flags, Index: index, Addrs: addrs}
+}
 
-Internet:
-Destination        Gateway            Flags               Netif Expire
-0/1                link#24            UScg                utun5
-default            link#24            UGScg               utun5
-default            10.8.0.1           UGScg               utun5
-default            192.168.1.1        UGScIg              en0
-10                 192.168.1.1        UGSc                en0
-`
-	gw, iface := parseDarwinPhysicalDefaultFromNetstat(sample)
-	if gw != "192.168.1.1" || iface != "en0" {
-		t.Fatalf("got gw=%q iface=%q, want 192.168.1.1 en0", gw, iface)
+func v4(a, b, c, d byte) *route.Inet4Addr { return &route.Inet4Addr{IP: [4]byte{a, b, c, d}} }
+
+func TestParseDarwinRoutes(t *testing.T) {
+	names := map[int]string{15: "en0", 26: "utun5", 30: "utun6"}
+	msgs := []route.Message{
+		// 0/2 → utun5（link 网关）
+		ribMsg(unix.RTF_UP|unix.RTF_STATIC, 26, v4(0, 0, 0, 0), v4(192, 0, 0, 0), &route.LinkAddr{Index: 26}, v4(100, 127, 0, 1)),
+		// 外部 VPN 接管的全局 default
+		ribMsg(unix.RTF_UP|unix.RTF_GATEWAY|unix.RTF_STATIC, 30, v4(0, 0, 0, 0), v4(0, 0, 0, 0), v4(10, 8, 0, 1), v4(10, 8, 0, 2)),
+		// 物理网卡上的 scoped default
+		ribMsg(unix.RTF_UP|unix.RTF_GATEWAY|unix.RTF_STATIC|unix.RTF_IFSCOPE, 15, v4(0, 0, 0, 0), v4(0, 0, 0, 0), v4(192, 168, 1, 1), v4(192, 168, 1, 8)),
+		// 绕行 host 路由
+		ribMsg(unix.RTF_UP|unix.RTF_GATEWAY|unix.RTF_HOST|unix.RTF_STATIC, 15, v4(43, 242, 200, 48), nil, v4(192, 168, 1, 1), v4(192, 168, 1, 8)),
+		// 已失效条目
+		ribMsg(unix.RTF_GATEWAY, 15, v4(1, 1, 1, 1), nil, v4(192, 168, 1, 1), nil),
+	}
+	routes := parseDarwinRoutes(msgs, names)
+	if len(routes) != 4 {
+		t.Fatalf("got %d routes: %+v", len(routes), routes)
+	}
+	tun, ok := darwinRouteFor(routes, netip.MustParsePrefix("0.0.0.0/2"))
+	if !ok || tun.Iface != "utun5" || tun.Gateway.IsValid() {
+		t.Fatalf("0/2 got %+v ok=%v", tun, ok)
+	}
+	if !darwinRouteCurrent(routes, "43.242.200.48", "192.168.1.1", "192.168.1.8") {
+		t.Fatal("bypass host with same gateway and src must be current")
+	}
+	if darwinRouteCurrent(routes, "43.242.200.48", "192.168.1.1", "10.0.0.9") {
+		t.Fatal("stale src must be rewritten")
+	}
+	if darwinRouteCurrent(routes, "43.242.200.48", "10.0.0.1", "") {
+		t.Fatal("other gateway must be rewritten")
+	}
+	gw, iface, ok := darwinDefaultPhysical(routes, isDarwinVirtualIface)
+	if !ok || gw.String() != "192.168.1.1" || iface != "en0" {
+		t.Fatalf("default got gw=%v iface=%q ok=%v, want scoped en0 fallback", gw, iface, ok)
 	}
 }
 
-func TestParseDarwinRouteGetInterface(t *testing.T) {
-	sample := `   route to: default
-destination: default
-       mask: 128.0.0.0
-  interface: utun4
-      flags: <UP,DONE,STATIC,PRCLONING,GLOBAL>
-`
-	if got := parseDarwinRouteGetInterface(sample); got != "utun4" {
-		t.Fatalf("got %q want utun4", got)
+func TestPlanDarwinTUNRoute(t *testing.T) {
+	dst := netip.MustParsePrefix("64.0.0.0/2")
+	at := func(iface string) []darwinRoute {
+		return []darwinRoute{{Dst: dst, Iface: iface}, {Dst: dst, Iface: "en0", Scoped: true}}
+	}
+	cases := []struct {
+		name   string
+		routes []darwinRoute
+		want   tunRouteAction
+	}{
+		{"missing", nil, tunRouteAdd},
+		{"owned", at("utun5"), tunRouteKeep},
+		{"hijacked to physical", at("en0"), tunRouteRepair},
+		{"external vpn", at("utun9"), tunRouteForeign},
+	}
+	for _, c := range cases {
+		if got := planDarwinTUNRoute(c.routes, dst, "utun5"); got != c.want {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
 	}
 }
 
@@ -102,6 +147,23 @@ func TestUpsertDarwinRouteWithRunner(t *testing.T) {
 		}
 		if calls[0] != strings.Join(addArgs, " ") || calls[1] != strings.Join(delArgs, " ") || calls[2] != strings.Join(addArgs, " ") {
 			t.Fatalf("unexpected call order: %v", calls)
+		}
+	})
+
+	t.Run("file exists with exit 0 still deletes then re-adds", func(t *testing.T) {
+		var calls []string
+		err := upsertDarwinRouteWithRunner(delArgs, addArgs, func(args []string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			if len(calls) == 1 {
+				return []byte("route: writing to routing socket: File exists\nadd host 1.2.3.4: gateway 10.0.0.1: File exists\n"), nil
+			}
+			return []byte("add host 1.2.3.4: gateway 10.0.0.1\n"), nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(calls) != 3 || calls[1] != strings.Join(delArgs, " ") {
+			t.Fatalf("expected add, delete, add; got %v", calls)
 		}
 	})
 

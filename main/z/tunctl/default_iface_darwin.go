@@ -4,8 +4,8 @@ package tunctl
 
 import (
 	"net"
-	"os/exec"
-	"strings"
+
+	"github.com/v2fly/v2ray-core/v5/main/z/helper"
 )
 
 // darwinDefaultRouteInterface 读取系统默认路由出口物理网卡（如 en0），忽略 utun 等虚拟隧道口。
@@ -25,55 +25,12 @@ func darwinDefaultGateway() (string, error) {
 	return gw, nil
 }
 
-func parseDarwinRouteGetDefault(out string) (gateway, iface string) {
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "gateway:"):
-			gateway = strings.TrimSpace(strings.TrimPrefix(line, "gateway:"))
-		case strings.HasPrefix(line, "interface:"):
-			iface = strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
-		}
-	}
-	return gateway, iface
-}
-
-func parseDarwinPhysicalDefaultFromNetstat(out string) (gateway, iface string) {
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[0] != "default" {
-			continue
-		}
-		gw := fields[1]
-		netif := fields[3]
-		if !isIPv4String(gw) || isVirtualBindIfaceName(netif) {
-			continue
-		}
-		return gw, netif
-	}
-	return "", ""
-}
-
-func isIPv4String(s string) bool {
-	ip := net.ParseIP(strings.TrimSpace(s))
-	return ip != nil && ip.To4() != nil
-}
-
 // darwinDefaultPhysicalEndpoint 返回默认物理出口的网关、本机 IPv4 和网卡名。
-// 若 OpenVPN 等临时把 default 改到 utun/link#，回退扫描 netstat 找物理网卡的默认路由。
+// 若 OpenVPN 等临时把 default 改到 utun/link#，回退到物理网卡上的 scoped default。
+// 网关对账每次路由变化都会调用，必须读路由表（sysctl），用 route get 会产生路由消息、自己再触发对账。
 func darwinDefaultPhysicalEndpoint() (gateway, src, iface string, err error) {
-	if out, rerr := exec.Command("/sbin/route", "-n", "get", "default").Output(); rerr == nil {
-		gw, ifc := parseDarwinRouteGetDefault(string(out))
-		if isIPv4String(gw) && ifc != "" && !isVirtualBindIfaceName(ifc) {
-			return gw, interfaceIPv4(ifc), ifc, nil
-		}
-	}
-	out, err := exec.Command("/usr/sbin/netstat", "-rn", "-f", "inet").Output()
+	gw, ifc, err := helper.DarwinDefaultPhysicalRoute(isVirtualBindIfaceName)
 	if err != nil {
-		return "", "", "", err
-	}
-	gw, ifc := parseDarwinPhysicalDefaultFromNetstat(string(out))
-	if gw == "" || ifc == "" {
 		return "", "", "", errNoDefaultRouteIface
 	}
 	return gw, interfaceIPv4(ifc), ifc, nil
