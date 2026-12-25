@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	gonet "net"
+	"sync/atomic"
 
 	core "github.com/v2fly/v2ray-core/v5"
 	"github.com/v2fly/v2ray-core/v5/app/proxyman"
@@ -64,6 +65,9 @@ type Handler struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 	dns             dns.Client
+	upBytes         atomic.Uint64
+	downBytes       atomic.Uint64
+	activeConns     atomic.Int32
 }
 
 // NewHandler create a new Handler based on the given configuration.
@@ -276,7 +280,7 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (internet.Conn
 					}
 				}
 
-				return h.getStatCounterConnection(conn), nil
+				return h.wrapConnection(conn, false), nil
 			}
 
 			newError("failed to get outbound handler with tag: ", tag).AtWarning().WriteToLog(session.ExportIDToError(ctx))
@@ -317,7 +321,7 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (internet.Conn
 			return nil, newError("unable to listen socket").Base(err)
 		}
 		conn := packetaddr.ToPacketAddrConnWrapper(packetConn, isStream)
-		return h.getStatCounterConnection(conn), nil
+		return h.wrapConnection(conn, true), nil
 	}
 
 	proxyEnvironment := envctx.EnvironmentFromContext(h.ctx).(environment.ProxyEnvironment)
@@ -327,7 +331,10 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (internet.Conn
 	}
 	ctx = envctx.ContextWithEnvironment(ctx, transportEnvironment)
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
-	return h.getStatCounterConnection(conn), err
+	if err != nil {
+		return nil, err
+	}
+	return h.wrapConnection(conn, true), nil
 }
 
 func (h *Handler) resolveIP(ctx context.Context, domain string, localAddr net.Address) net.Address {
@@ -344,17 +351,6 @@ func (h *Handler) resolveIP(ctx context.Context, domain string, localAddr net.Ad
 		return nil
 	}
 	return net.IPAddress(ips[dice.Roll(len(ips))])
-}
-
-func (h *Handler) getStatCounterConnection(conn internet.Connection) internet.Connection {
-	if h.uplinkCounter != nil || h.downlinkCounter != nil {
-		return &internet.StatCouterConnection{
-			Connection:   conn,
-			ReadCounter:  h.downlinkCounter,
-			WriteCounter: h.uplinkCounter,
-		}
-	}
-	return conn
 }
 
 // GetOutbound implements proxy.GetOutbound.

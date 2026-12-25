@@ -70,10 +70,26 @@ func (h *Handler) loadServerConfigSource() (*pb.GetConfigRes, rvstore.TunProfile
 	tun := file.Tun
 	logProfile := file.LogProfile
 
-	if rs := h.hooks.GetRS(); rs != nil && len(rs.ServerSnapshot()) > 0 {
-		cfg := rebuildConfigFromRS(rs)
-		if cfg != nil {
-			return cfg, tun, logProfile, "runtime", nil
+	if rs := h.hooks.GetRS(); rs != nil {
+		if latest := rs.LatestConfig(); latest != nil && len(latest.Config) > 0 {
+			return latest, tun, logProfile, "runtime", nil
+		}
+		if len(rs.ServerSnapshot()) > 0 {
+			cfg := rebuildConfigFromRS(rs)
+			if cfg != nil {
+				return cfg, tun, logProfile, "runtime", nil
+			}
+		}
+	}
+	if h.hooks.GetConfig != nil {
+		agentCfg := h.hooks.GetConfig()
+		if agentCfg.EffectiveMode() == "local" && strings.TrimSpace(agentCfg.LocalConfig) != "" {
+			return &pb.GetConfigRes{
+				Version: 1,
+				Config: []*pb.ConfigItem{
+					{Key: "local", Config: agentCfg.LocalConfig, Version: 1},
+				},
+			}, tun, logProfile, "local", nil
 		}
 	}
 	cached, err := h.store.RVStore().LoadConfigCache()

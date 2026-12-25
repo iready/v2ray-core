@@ -21,7 +21,7 @@ func TestParseOutbounds(t *testing.T) {
 	if got[0].Network != "tcp" || got[0].Security != "tls" || got[0].ServerKey != "alpha" {
 		t.Fatalf("proxy stream: %+v", got[0])
 	}
-	if got[1].Remote || got[1].Address != "127.0.0.1" || got[1].Port != 9 {
+	if got[1].Remote || !got[1].IsRedirect || got[1].Address != "127.0.0.1" || got[1].Port != 9 {
 		t.Fatalf("freedom: %+v", got[1])
 	}
 	if got[2].Remote {
@@ -55,5 +55,31 @@ func TestFindOutbound(t *testing.T) {
 	}
 	if _, ok := FindOutbound(rs, "alpha", "missing"); ok {
 		t.Fatal("missing should not hit")
+	}
+}
+
+func TestDirectTrafficSummaryAndCacheImmutability(t *testing.T) {
+	list := []OutboundSnapshot{
+		{Tag: "direct", Protocol: "freedom", IsRedirect: false, UploadBytes: 100, DownloadBytes: 200, ActiveConns: 2},
+		{Tag: "direct2", Protocol: "freedom", IsRedirect: false, UploadBytes: 50, DownloadBytes: 70, ActiveConns: 1},
+		{Tag: "redir", Protocol: "freedom", IsRedirect: true, UploadBytes: 999, DownloadBytes: 999, ActiveConns: 9},
+		{Tag: "proxy", Protocol: "vless", Remote: true, UploadBytes: 500, DownloadBytes: 600, ActiveConns: 5},
+	}
+	up, down, active := DirectTrafficSummary(list)
+	if up != 150 || down != 270 || active != 3 {
+		t.Fatalf("DirectTrafficSummary = (%d, %d, %d), want (150, 270, 3)", up, down, active)
+	}
+
+	raw := `{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"redir","protocol":"freedom","settings":{"redirect":"127.0.0.1:8080"}}]}`
+	rs := &RS{Servers: map[string]*ServerInstance{"cache-test": {Key: "cache-test", RawJSON: raw}}}
+	first := ListOutbounds(rs)
+	if len(first) != 2 || first[0].IsRedirect || !first[1].IsRedirect {
+		t.Fatalf("unexpected first list: %+v", first)
+	}
+	first[0].UploadBytes = 12345
+	first[0].ActiveConns = 7
+	second := ListOutbounds(rs)
+	if second[0].UploadBytes != 0 || second[0].ActiveConns != 0 {
+		t.Fatalf("cached outbound was mutated: %+v", second[0])
 	}
 }

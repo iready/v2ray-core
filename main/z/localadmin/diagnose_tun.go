@@ -201,6 +201,25 @@ func checkTunOSInterfaces(snap StatusSnapshot, osDiag tunctl.TunDiagSnapshot, tu
 	return ch
 }
 
+func checkProcessPriority(osDiag tunctl.TunDiagSnapshot) DiagnoseCheck {
+	ch := DiagnoseCheck{
+		ID:      "process_priority",
+		Section: "基础",
+		Title:   "进程调度优先级",
+	}
+	if osDiag.ProcessPriorityLow {
+		ch.OK = true
+		ch.Level = "warn"
+		ch.Detail = fmt.Sprintf("%s（偏低）", osDiag.ProcessPriority)
+		ch.Hint = "高 CPU 负载时可能引发 TUN/DNS 整体卡顿；重启新版 rocket 或在任务管理器调为高优先级"
+		return ch
+	}
+	ch.OK = true
+	ch.Level = "ok"
+	ch.Detail = osDiag.ProcessPriority
+	return ch
+}
+
 func checkTunOSRoutes(snap StatusSnapshot, osDiag tunctl.TunDiagSnapshot) DiagnoseCheck {
 	ch := DiagnoseCheck{
 		ID:      "os_routes",

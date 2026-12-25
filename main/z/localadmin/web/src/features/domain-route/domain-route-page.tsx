@@ -31,7 +31,7 @@ function statusBadge(status: string) {
   }
 }
 
-export default function DomainRoutePage() {
+export function DomainRouteSection({ embedded = false }: { embedded?: boolean }) {
   const [text, setText] = useState('')
   const [remark, setRemark] = useState('')
   const [items, setItems] = useState<DomainRouteRequestItem[]>([])
@@ -90,7 +90,7 @@ export default function DomainRoutePage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className={embedded ? 'space-y-4' : 'space-y-6'}>
       {isLocalMode ? (
         <div className="border-border bg-muted/40 flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm">
           <Info className="text-muted-foreground size-4 shrink-0" />
@@ -163,4 +163,8 @@ export default function DomainRoutePage() {
       </Card>
     </div>
   )
+}
+
+export default function DomainRoutePage() {
+  return <DomainRouteSection />
 }

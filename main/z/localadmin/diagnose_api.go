@@ -258,6 +258,11 @@ func (h *Handler) runDiagnose() DiagnoseReport {
 		},
 		h.checkRuntimeSnapshot(snap),
 		checkElevated(),
+	)
+	if osDiag.ProcessPriority != "" {
+		checks = append(checks, checkProcessPriority(osDiag))
+	}
+	checks = append(checks,
 		checkWire(snap),
 		checkInstances(snap),
 	)

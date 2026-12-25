@@ -150,6 +150,17 @@ func main() {
 		}
 	}
 
+	// Windows 专属：按配置优先级（默认 High）启动并关闭 EcoQoS，防止满载时 TUN/DNS 被饿死。
+	if goruntime.GOOS == "windows" {
+		want := adminStore.LoadProcessPriority()
+		prev, cur, ecoDisabled, prioErr := tunctl.ApplyProcessPriority(want)
+		if prioErr != nil {
+			log.Printf("windows 进程优先级提升失败 (%s -> %s): %v", prev, cur, prioErr)
+		} else {
+			log.Printf("windows 进程优先级已调整: %s -> %s (ecoqos_disabled=%t)", prev, cur, ecoDisabled)
+		}
+	}
+
 	agentCfg, err := adminStore.Load()
 	if err != nil {
 		log.Fatalf("读取 agent.json: %v", err)

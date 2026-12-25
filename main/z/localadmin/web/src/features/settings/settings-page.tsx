@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { Braces, CheckCircle2, Cloud, Code2, Plus, Shield, Trash2, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
+import { DiagnoseSection } from '@/features/diagnose/diagnose-page'
+import { LogSettingsSection } from '@/features/log/log-page'
 import {
   apiErrorMessage,
   fetchConfig,
@@ -59,6 +62,10 @@ function StatusBadge({ ok, okLabel, failLabel }: { ok: boolean; okLabel: string;
 }
 
 export default function SettingsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawTab = searchParams.get('tab')
+  const activeTab: 'connection' | 'log' | 'diagnose' =
+    rawTab === 'log' || rawTab === 'diagnose' ? rawTab : 'connection'
   const [cfg, setCfg] = useState<AgentConfig | null>(null)
   const [runtime, setRuntime] = useState<StatusSnapshot | null>(null)
   const [saving, setSaving] = useState(false)
@@ -208,17 +215,45 @@ export default function SettingsPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">运行配置</h1>
-          <p className="text-muted-foreground mt-1 text-sm">
-            切换远程控制面模式或本地直贴 v2fly JSON 模式，以及系统登录自启 / 提权。
-          </p>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold tracking-tight">设置与排查</h1>
+          <div className="bg-muted/70 border-border inline-flex rounded-lg border p-0.5">
+            {(
+              [
+                { id: 'connection', label: '连接与自启' },
+                { id: 'log', label: '运行日志' },
+                { id: 'diagnose', label: '一键排查' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() =>
+                  setSearchParams(tab.id === 'connection' ? {} : { tab: tab.id }, { replace: true })
+                }
+                className={cn(
+                  'cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                  activeTab === tab.id
+                    ? 'bg-card text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Mode Switcher */}
+      {activeTab === 'log' ? (
+        <LogSettingsSection embedded />
+      ) : activeTab === 'diagnose' ? (
+        <DiagnoseSection embedded />
+      ) : (
+        <>
+          {/* Mode Switcher */}
       <div className="grid gap-3 sm:grid-cols-2">
         <button
           type="button"
@@ -560,6 +595,8 @@ export default function SettingsPage() {
             </div>
           </CardContent>
         </Card>
+      )}
+        </>
       )}
     </div>
   )

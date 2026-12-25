@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -6,6 +7,9 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { DomainRouteSection } from '@/features/domain-route/domain-route-page'
+import { TunTopologyCard } from '@/features/tun/tun-topology-card'
+import { cn } from '@/lib/utils'
 import {
   apiErrorMessage,
   disableTun,
@@ -114,6 +118,7 @@ function CheckRow({ checked, label, hint, onChange }: CheckRowProps) {
 }
 
 export default function TunPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [profile, setProfile] = useState<TunProfile | null>(null)
   const [runtime, setRuntime] = useState<StatusSnapshot | null>(null)
   const [tunIPv4, setTunIPv4] = useState('')
@@ -125,6 +130,7 @@ export default function TunPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [opsLoading, setOpsLoading] = useState(false)
+  const [topologyRefreshKey, setTopologyRefreshKey] = useState(0)
 
   const patch = useCallback((partial: Partial<TunProfile>) => {
     setProfile((prev) => (prev ? { ...prev, ...partial } : prev))
@@ -172,8 +178,10 @@ export default function TunPage() {
         toast.success('TUN 已开启')
       }
       await refreshRuntime()
+      window.dispatchEvent(new CustomEvent('rocket-status-changed'))
       const p = await fetchTunProfile()
       setProfile(p)
+      setTopologyRefreshKey((k) => k + 1)
     } catch (e) {
       toast.error(apiErrorMessage(e, 'TUN 操作失败'))
     } finally {
@@ -276,6 +284,7 @@ export default function TunPage() {
       })
       setProfile(saved)
       applyProfileToForm(saved, setTunIPv4, setTunPrefix)
+      setTopologyRefreshKey((k) => k + 1)
       toast.success('已保存并应用')
     } catch (e) {
       toast.error(apiErrorMessage(e, '保存失败'))
@@ -293,153 +302,193 @@ export default function TunPage() {
   const bypassLoopback = boolDefault(profile.bypass_loopback, true)
   const ownerCandidates = profile.tun_owner_candidates ?? []
   const bindCandidates = profile.bind_interface_candidates ?? []
+  const isLocalMode = runtime?.mode === 'local'
+  const activeTab = !isLocalMode && searchParams.get('tab') === 'domain-route' ? 'domain-route' : 'tun'
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 pb-24">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">TUN 配置</h1>
-          <p className="text-muted-foreground mt-1 text-sm">
-            运行开关、Helper 与分流偏好；公网先进 TUN，再由路由决定直连或代理。
-          </p>
+    <div className="space-y-4 pb-20">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-xl font-semibold tracking-tight">TUN 与分流</h1>
+          {!isLocalMode ? (
+            <div className="bg-muted/70 border-border inline-flex rounded-lg border p-0.5">
+              {(
+                [
+                  { id: 'tun', label: 'TUN 设置' },
+                  { id: 'domain-route', label: '域名录入申请' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() =>
+                    setSearchParams(tab.id === 'tun' ? {} : { tab: tab.id }, { replace: true })
+                  }
+                  className={cn(
+                    'cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                    activeTab === tab.id
+                      ? 'bg-card text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
-        <div className="flex gap-2">
-          <Button type="button" variant="outline" disabled={saving || loading || opsLoading} onClick={() => void load()}>
-            刷新
-          </Button>
-          <Button type="button" disabled={saving} onClick={() => void handleSave()}>
-            {saving ? '保存中…' : '保存并应用'}
-          </Button>
-        </div>
+        {activeTab === 'tun' ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {showHelper && !runtime?.tun_helper_installed ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={opsLoading}
+                onClick={() => void handleInstallHelper()}
+              >
+                安装 Helper
+              </Button>
+            ) : null}
+            {showHelper && runtime?.tun_helper_installed ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={opsLoading}
+                onClick={() => void handleUninstallHelper()}
+              >
+                拆卸 Helper
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant={runtime?.tun_enabled ? 'outline' : 'default'}
+              disabled={!runtime?.agent_ready || opsLoading}
+              onClick={() => void handleTunToggle()}
+            >
+              {runtime?.tun_enabled ? '关闭 TUN' : '开启 TUN'}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={saving}
+              onClick={() => void handleSave()}
+            >
+              {saving ? '保存中…' : '保存并应用'}
+            </Button>
+          </div>
+        ) : null}
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>运行控制</CardTitle>
-          <CardDescription>
-            {tunRuntimeCaption(runtime)}
-            {runtime?.tun_degraded_reason ? ` · ${runtime.tun_degraded_reason}` : ''}
-            {runtime?.tun_if_name ? ` · ${runtime.tun_if_name}` : ''}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-wrap gap-2">
-          {showHelper && !runtime?.tun_helper_installed ? (
-            <Button type="button" variant="outline" disabled={opsLoading} onClick={() => void handleInstallHelper()}>
-              安装 Helper
-            </Button>
-          ) : null}
-          {showHelper && runtime?.tun_helper_installed ? (
-            <Button type="button" variant="outline" disabled={opsLoading} onClick={() => void handleUninstallHelper()}>
-              拆卸 Helper
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            disabled={!runtime?.agent_ready || opsLoading}
-            onClick={() => void handleTunToggle()}
-          >
-            {runtime?.tun_enabled ? '关闭 TUN' : '开启 TUN'}
-          </Button>
-        </CardContent>
-      </Card>
+      {activeTab === 'domain-route' ? (
+        <DomainRouteSection embedded />
+      ) : (
+        <>
+          <TunTopologyCard refreshKey={topologyRefreshKey} />
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">启用与网卡绑定</CardTitle>
+                <CardDescription>
+                  {tunRuntimeCaption(runtime)}
+                  {runtime?.tun_degraded_reason ? ` · ${runtime.tun_degraded_reason}` : ''}
+                  {runtime?.tun_if_name ? ` · ${runtime.tun_if_name}` : ''}
+                  {' · '}
+                  模板：{profile.server_has_template ? '已下发' : '未下发'}
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <CheckRow
+                  checked={profile.use}
+                  label="启用 TUN"
+                  hint="本地优先于服务端模板；关闭后不再注入 TUN。"
+                  onChange={(use) => patch({ use })}
+                />
 
-      <Card>
-        <CardHeader>
-          <CardTitle>启用</CardTitle>
-          <CardDescription>
-            模板：{profile.server_has_template ? '服务端已下发 services.tun' : '未下发，可仅用本地覆盖'}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <CheckRow
-            checked={profile.use}
-            label="启用 TUN"
-            hint="本地优先于服务端模板；关闭后不再注入 TUN。"
-            onChange={(use) => patch({ use })}
-          />
+                {profile.use ? (
+                  <>
+                    <Separator />
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <Label htmlFor="tun-ipv4">本机 TUN IPv4</Label>
+                        <Input
+                          id="tun-ipv4"
+                          value={tunIPv4}
+                          onChange={(e) => setTunIPv4(e.target.value)}
+                          placeholder={profile.default_tun_ipv4 ?? ''}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="tun-prefix">前缀</Label>
+                        <Input
+                          id="tun-prefix"
+                          type="number"
+                          min={1}
+                          max={32}
+                          value={tunPrefix}
+                          onChange={(e) => setTunPrefix(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <p className="text-muted-foreground text-xs">
+                      默认 {profile.default_tun_ipv4 || '—'}/{profile.default_tun_prefix ?? '—'}
+                    </p>
 
-          {profile.use ? (
-            <>
-              <Separator />
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="tun-ipv4">本机 TUN IPv4</Label>
-                  <Input
-                    id="tun-ipv4"
-                    value={tunIPv4}
-                    onChange={(e) => setTunIPv4(e.target.value)}
-                    placeholder={profile.default_tun_ipv4 ?? ''}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="tun-prefix">前缀</Label>
-                  <Input
-                    id="tun-prefix"
-                    type="number"
-                    min={1}
-                    max={32}
-                    value={tunPrefix}
-                    onChange={(e) => setTunPrefix(e.target.value)}
-                  />
-                </div>
-              </div>
-              <p className="text-muted-foreground text-xs">
-                默认 {profile.default_tun_ipv4 || '—'}/{profile.default_tun_prefix ?? '—'}，须与用户态栈一致。
-              </p>
+                    {ownerCandidates.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="tun-owner-key">承载实例</Label>
+                        <Select
+                          id="tun-owner-key"
+                          value={profile.tun_owner_key ?? ''}
+                          onChange={(e) => patch({ tun_owner_key: e.target.value || undefined })}
+                        >
+                          <option value="">自动（第一个可用 key）</option>
+                          {ownerCandidates.map((key) => (
+                            <option key={key} value={key}>
+                              {key}
+                            </option>
+                          ))}
+                        </Select>
+                        <p className="text-muted-foreground text-xs">
+                          全局仅一个 {tunDeviceName(osName)} 设备。
+                        </p>
+                      </div>
+                    ) : null}
 
-              {ownerCandidates.length > 0 ? (
-                <div className="space-y-2">
-                  <Label htmlFor="tun-owner-key">承载实例</Label>
-                  <Select
-                    id="tun-owner-key"
-                    value={profile.tun_owner_key ?? ''}
-                    onChange={(e) => patch({ tun_owner_key: e.target.value || undefined })}
-                  >
-                    <option value="">自动（第一个可用 key）</option>
-                    {ownerCandidates.map((key) => (
-                      <option key={key} value={key}>
-                        {key}
-                      </option>
-                    ))}
-                  </Select>
-                  <p className="text-muted-foreground text-xs">
-                    全局仅一个 {tunDeviceName(osName)} 设备。
-                  </p>
-                </div>
-              ) : null}
+                    {bindCandidates.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="bind-interface">出站绑网卡</Label>
+                        <Select
+                          id="bind-interface"
+                          value={profile.bind_interface ?? ''}
+                          onChange={(e) => patch({ bind_interface: e.target.value || undefined })}
+                        >
+                          <option value="">自动（默认路由网卡）</option>
+                          {bindCandidates.map((name) => (
+                            <option key={name} value={name}>
+                              {name}
+                            </option>
+                          ))}
+                        </Select>
+                        <p className="text-muted-foreground text-xs">
+                          {profile.bind_interface_effective
+                            ? `当前生效：${profile.bind_interface_effective}${!profile.bind_interface ? '（自动）' : ''}`
+                            : '绑定物理网卡，避免经 TUN 回环。'}
+                        </p>
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </CardContent>
+            </Card>
 
-              {bindCandidates.length > 0 ? (
-                <div className="space-y-2">
-                  <Label htmlFor="bind-interface">出站绑网卡</Label>
-                  <Select
-                    id="bind-interface"
-                    value={profile.bind_interface ?? ''}
-                    onChange={(e) => patch({ bind_interface: e.target.value || undefined })}
-                  >
-                    <option value="">自动（默认路由网卡）</option>
-                    {bindCandidates.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </Select>
-                  <p className="text-muted-foreground text-xs">
-                    {profile.bind_interface_effective
-                      ? `当前生效：${profile.bind_interface_effective}${!profile.bind_interface ? '（自动）' : ''}`
-                      : '绑定物理网卡，避免经 TUN 回环。'}
-                  </p>
-                </div>
-              ) : null}
-            </>
-          ) : null}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>DNS</CardTitle>
-          <CardDescription>空则用默认；国内可配多台，自上而下依次尝试。</CardDescription>
-        </CardHeader>
+            <Card className="h-full">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">DNS 分流</CardTitle>
+                <CardDescription>空则用默认；国内可配多台，自上而下依次尝试。</CardDescription>
+              </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="cn-dns">国内（geosite:cn）</Label>
@@ -506,6 +555,7 @@ export default function TunPage() {
           </div>
         </CardContent>
       </Card>
+      </div>
 
       <Card>
         <CardHeader>
@@ -595,6 +645,8 @@ export default function TunPage() {
           </Button>
         </div>
       </div>
+        </>
+      )}
     </div>
   )
 }

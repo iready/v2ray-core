@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/v2fly/v2ray-core/v5/main/z/rocket"
+	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 	"github.com/v2fly/v2ray-core/v5/main/z/tunctl"
 )
 
@@ -29,6 +30,7 @@ type Handler struct {
 }
 
 func NewHandler(store *Store, hooks Hooks) *Handler {
+	defaultTrafficSampler.start()
 	token := make([]byte, 32)
 	_, err := rand.Read(token)
 	return &Handler{store: store, hooks: hooks, csrfToken: hex.EncodeToString(token), csrfErr: err}
@@ -45,13 +47,24 @@ func (h *Handler) GetSession(c *gin.Context) {
 func (h *Handler) GetStatus(c *gin.Context) {
 	cfg := h.hooks.GetConfig()
 	rs := h.hooks.GetRS()
-	rt := h.store.LoadRuntime()
-	snap := BuildStatus(rs, cfg, rt)
-	if cached, err := h.store.RVStore().LoadConfigCache(); err == nil && cached != nil && cached.Config != nil {
-		snap.TunInConfig = rocket.ConfigHasTUN(rs, cached.Config)
+	file, fileErr := h.store.RVStore().Load()
+	var rt rvstore.Runtime
+	if fileErr == nil && file != nil {
+		rt = file.Runtime
 	}
-	if profile, err := h.store.LoadTunProfile(); err == nil {
-		snap.TunLocalUse = profile.Use
+	snap := BuildStatus(rs, cfg, rt)
+	if !snap.TunInConfig {
+		if has, ok := h.store.RVStore().CachedConfigHasTUN(tunctl.HasTUNService); ok {
+			snap.TunInConfig = has
+		}
+	}
+	if fileErr == nil && file != nil {
+		snap.TunLocalUse = file.Tun.Use
+		if snap.OS == "windows" {
+			if target, ok := tunctl.NormalizeProcessPriority(file.ProcessPriority); ok {
+				snap.ProcessPriorityTarget = target
+			}
+		}
 	}
 	c.JSON(http.StatusOK, snap)
 }

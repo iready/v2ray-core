@@ -2,6 +2,7 @@ package outbound_test
 
 import (
 	"context"
+	gonet "net"
 	"testing"
 	_ "unsafe"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/v2fly/v2ray-core/v5/features/outbound"
 	"github.com/v2fly/v2ray-core/v5/proxy/freedom"
 	"github.com/v2fly/v2ray-core/v5/transport/internet"
+	_ "github.com/v2fly/v2ray-core/v5/transport/internet/tcp"
 )
 
 func TestInterfaces(t *testing.T) {
@@ -32,7 +34,29 @@ func TestInterfaces(t *testing.T) {
 //go:linkname toContext github.com/v2fly/v2ray-core/v5.toContext
 func toContext(ctx context.Context, v *core.Instance) context.Context
 
+func startLoopbackListener(t *testing.T) net.Port {
+	t.Helper()
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return net.Port(ln.Addr().(*gonet.TCPAddr).Port)
+}
+
 func TestOutboundWithoutStatCounter(t *testing.T) {
+	port := startLoopbackListener(t)
 	config := &core.Config{
 		App: []*anypb.Any{
 			serial.ToTypedMessage(&stats.Config{}),
@@ -61,14 +85,28 @@ func TestOutboundWithoutStatCounter(t *testing.T) {
 		Tag:           "tag",
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
 	})
-	conn, _ := h.(*Handler).Dial(ctx, net.TCPDestination(net.DomainAddress("localhost"), 13146))
-	_, ok := conn.(*internet.StatCouterConnection)
-	if ok {
-		t.Errorf("Expected conn to not be StatCouterConnection")
+	handler := h.(*Handler)
+	conn, err := handler.Dial(ctx, net.TCPDestination(net.LocalHostIP, port))
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	statConn, ok := conn.(*internet.StatCouterConnection)
+	if !ok {
+		_ = conn.Close()
+		t.Fatalf("Expected conn to be StatCouterConnection, got %T", conn)
+	}
+	if statConn.ReadCounter != nil || statConn.WriteCounter != nil {
+		_ = conn.Close()
+		t.Errorf("Expected nil stat counters, got read=%v write=%v", statConn.ReadCounter, statConn.WriteCounter)
+	}
+	_ = conn.Close()
+	if _, _, active := handler.TrafficStats(); active != 0 {
+		t.Errorf("Expected activeConns=0 after Close, got %d", active)
 	}
 }
 
 func TestOutboundWithStatCounter(t *testing.T) {
+	port := startLoopbackListener(t)
 	config := &core.Config{
 		App: []*anypb.Any{
 			serial.ToTypedMessage(&stats.Config{}),
@@ -98,9 +136,22 @@ func TestOutboundWithStatCounter(t *testing.T) {
 		Tag:           "tag",
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
 	})
-	conn, _ := h.(*Handler).Dial(ctx, net.TCPDestination(net.DomainAddress("localhost"), 13146))
-	_, ok := conn.(*internet.StatCouterConnection)
+	handler := h.(*Handler)
+	conn, err := handler.Dial(ctx, net.TCPDestination(net.LocalHostIP, port))
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	statConn, ok := conn.(*internet.StatCouterConnection)
 	if !ok {
-		t.Errorf("Expected conn to be StatCouterConnection")
+		_ = conn.Close()
+		t.Fatalf("Expected conn to be StatCouterConnection, got %T", conn)
+	}
+	if statConn.ReadCounter == nil || statConn.WriteCounter == nil {
+		_ = conn.Close()
+		t.Errorf("Expected non-nil stat counters, got read=%v write=%v", statConn.ReadCounter, statConn.WriteCounter)
+	}
+	_ = conn.Close()
+	if _, _, active := handler.TrafficStats(); active != 0 {
+		t.Errorf("Expected activeConns=0 after Close, got %d", active)
 	}
 }

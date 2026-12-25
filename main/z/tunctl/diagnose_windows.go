@@ -134,6 +134,7 @@ func collectPlatformTunDiag(tunIPv4 string, snap *TunDiagSnapshot) {
 
 	snap.OSDNSTakeover = nrptRules
 	snap.OSNotes = append(snap.OSNotes, nrptNotes...)
+	snap.ProcessPriority, snap.ProcessPriorityLow, _ = CurrentProcessPriority()
 	if route4Note != "" {
 		snap.OSNotes = append(snap.OSNotes, route4Note)
 	}

@@ -4,6 +4,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/v2fly/v2ray-core/v5/main/z/applog"
 	"github.com/v2fly/v2ray-core/v5/main/z/mitmctl"
 	"github.com/v2fly/v2ray-core/v5/main/z/tunctl"
 )
@@ -45,4 +46,5 @@ func (rt *runtime) shutdown(reason string) {
 	case <-time.After(15 * time.Second):
 		log.Printf("phase=shutdown result=timeout elapsed=%s; process exit releases adapter handles", time.Since(at))
 	}
+	applog.Flush()
 }

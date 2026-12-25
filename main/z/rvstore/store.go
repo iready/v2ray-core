@@ -36,17 +36,28 @@ type Runtime struct {
 
 // AgentFile ~/.rv/agent.json 完整结构。
 type AgentFile struct {
-	Connection Connection  `json:"connection"`
-	Tun        TunProfile  `json:"tun,omitempty"`
-	LogProfile LogProfile  `json:"log_profile,omitempty"`
-	Mitm       MitmProfile `json:"mitm,omitempty"`
-	Cache      V2Cache     `json:"cache,omitempty"`
-	Runtime    Runtime     `json:"runtime,omitempty"`
+	Connection      Connection  `json:"connection"`
+	Tun             TunProfile  `json:"tun,omitempty"`
+	LogProfile      LogProfile  `json:"log_profile,omitempty"`
+	Mitm            MitmProfile `json:"mitm,omitempty"`
+	ProcessPriority string      `json:"process_priority,omitempty"`
+	Cache           V2Cache     `json:"cache,omitempty"`
+	Runtime         Runtime     `json:"runtime,omitempty"`
 }
 
 // Store 读写 ~/.rv/agent.json。
 type Store struct {
-	mu sync.Mutex
+	mu            sync.Mutex
+	cachedPath    string
+	cachedModTime time.Time
+	cachedSize    int64
+	cachedData    []byte
+
+	tunCacheValid bool
+	tunCacheToken string
+	tunCacheVer   int32
+	tunCacheLen   int
+	tunCacheHas   bool
 }
 
 func NewStore() *Store { return &Store{} }
@@ -91,12 +102,30 @@ func (s *Store) Load() (*AgentFile, error) {
 
 func (s *Store) loadLocked() (*AgentFile, error) {
 	path := AgentPath()
-	data, err := os.ReadFile(path)
+	st, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			s.cachedPath = ""
+			s.cachedData = nil
 			return &AgentFile{Connection: DefaultConnection()}, nil
 		}
 		return nil, err
+	}
+	var data []byte
+	if path == s.cachedPath && st.Size() == s.cachedSize && st.ModTime().Equal(s.cachedModTime) && s.cachedData != nil {
+		data = s.cachedData
+	} else {
+		data, err = os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return &AgentFile{Connection: DefaultConnection()}, nil
+			}
+			return nil, err
+		}
+		s.cachedPath = path
+		s.cachedSize = st.Size()
+		s.cachedModTime = st.ModTime()
+		s.cachedData = data
 	}
 	// 空文件视同不存在：旧 WriteFile 在 SIGKILL 下会留下 0 字节截断结果。
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -127,7 +156,23 @@ func (s *Store) saveLocked(file *AgentFile) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(AgentPath(), data, 0600)
+	path := AgentPath()
+	if err := writeFileAtomic(path, data, 0600); err != nil {
+		return err
+	}
+	if st, err := os.Stat(path); err == nil {
+		s.cachedPath = path
+		s.cachedSize = st.Size()
+		s.cachedModTime = st.ModTime()
+		s.cachedData = data
+	} else {
+		s.cachedPath = ""
+		s.cachedData = nil
+	}
+	if file.Cache.Version != s.tunCacheVer || file.Cache.Token != s.tunCacheToken || len(file.Cache.ConfigByte) != s.tunCacheLen {
+		s.tunCacheValid = false
+	}
+	return nil
 }
 
 // writeFileAtomic 先写同目录临时文件再 rename，避免 O_TRUNC 后被强杀留下空 agent.json。
@@ -269,11 +314,15 @@ func (s *Store) LoadConfigCache() (*pb.SaveConf, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(file.Cache.ConfigByte) == 0 {
+	return decodeConfigCache(file.Cache)
+}
+
+func decodeConfigCache(cache V2Cache) (*pb.SaveConf, error) {
+	if len(cache.ConfigByte) == 0 {
 		return nil, os.ErrNotExist
 	}
-	key := encryptionKey(file.Cache.Token)
-	decrypted, err := decryptConfig(file.Cache.ConfigByte, key)
+	key := encryptionKey(cache.Token)
+	decrypted, err := decryptConfig(cache.ConfigByte, key)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt config: %w", err)
 	}
@@ -282,9 +331,45 @@ func (s *Store) LoadConfigCache() (*pb.SaveConf, error) {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
 	return &pb.SaveConf{
-		Token:  file.Cache.Token,
+		Token:  cache.Token,
 		Config: &config,
 	}, nil
+}
+
+// CachedConfigHasTUN 按缓存版本 memoize 解密结果，避免 /api/status 轮询反复 AES 解密与反序列化。
+func (s *Store) CachedConfigHasTUN(check func(raw string) bool) (has bool, ok bool) {
+	if check == nil {
+		return false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file, err := s.loadLocked()
+	if err != nil || len(file.Cache.ConfigByte) == 0 {
+		return false, false
+	}
+	if s.tunCacheValid &&
+		s.tunCacheToken == file.Cache.Token &&
+		s.tunCacheVer == file.Cache.Version &&
+		s.tunCacheLen == len(file.Cache.ConfigByte) {
+		return s.tunCacheHas, true
+	}
+	decoded, err := decodeConfigCache(file.Cache)
+	if err != nil || decoded == nil || decoded.Config == nil {
+		return false, false
+	}
+	found := false
+	for _, item := range decoded.Config.Config {
+		if item != nil && item.Config != "" && check(item.Config) {
+			found = true
+			break
+		}
+	}
+	s.tunCacheValid = true
+	s.tunCacheToken = file.Cache.Token
+	s.tunCacheVer = file.Cache.Version
+	s.tunCacheLen = len(file.Cache.ConfigByte)
+	s.tunCacheHas = found
+	return found, true
 }
 
 func (s *Store) SaveConfigCache(config *pb.GetConfigRes, token string) error {
@@ -307,6 +392,25 @@ func (s *Store) SaveConfigCache(config *pb.GetConfigRes, token string) error {
 		ConfigByte: encrypted,
 		Version:    config.Version,
 	}
+	return s.saveLocked(file)
+}
+
+func (s *Store) LoadProcessPriority() string {
+	file, err := s.Load()
+	if err != nil {
+		return ""
+	}
+	return file.ProcessPriority
+}
+
+func (s *Store) SaveProcessPriority(priority string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	file.ProcessPriority = priority
 	return s.saveLocked(file)
 }
 

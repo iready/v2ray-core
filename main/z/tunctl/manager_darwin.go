@@ -285,14 +285,30 @@ type Manager struct {
 	bypassPlan         BypassPlan
 	routePlan          RoutePlan
 	systemRoutes       []string
+	lastPingAt         time.Time
+	lastPingOK         bool
 }
+
+const helperPingCacheTTL = 5 * time.Second
 
 var defaultManager = &Manager{client: NewHelperClient()}
 
 func Default() *Manager { return defaultManager }
 
 func (m *Manager) HelperInstalled() bool {
-	return m.client.Ping() == nil
+	m.mu.Lock()
+	if !m.lastPingAt.IsZero() && time.Since(m.lastPingAt) < helperPingCacheTTL {
+		ok := m.lastPingOK
+		m.mu.Unlock()
+		return ok
+	}
+	m.mu.Unlock()
+	ok := m.client.Ping() == nil
+	m.mu.Lock()
+	m.lastPingAt = time.Now()
+	m.lastPingOK = ok
+	m.mu.Unlock()
+	return ok
 }
 
 type Status struct {
@@ -309,14 +325,14 @@ func (m *Manager) IfName() string {
 }
 
 func (m *Manager) Status() Status {
+	installed := m.HelperInstalled()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := Status{
+	return Status{
 		Enabled:         m.active && !userOptedOut(),
-		HelperInstalled: m.client.Ping() == nil,
+		HelperInstalled: installed,
 		IfName:          m.ifName,
 	}
-	return st
 }
 
 func (m *Manager) SetBypassPlan(plan BypassPlan) {

@@ -35,6 +35,12 @@ export interface ServerInstanceStatus {
   last_error?: string
 }
 
+export interface TrafficSample {
+  at: number
+  up_bps: number
+  down_bps: number
+}
+
 export interface StatusSnapshot {
   mode?: 'remote' | 'local'
   wire_connected: boolean
@@ -65,6 +71,10 @@ export interface StatusSnapshot {
   tun_bind_auto?: boolean
   elevated?: boolean
   autostart_installed?: boolean
+  process_priority?: string
+  process_priority_low?: boolean
+  process_priority_target?: 'high' | 'above_normal' | 'normal' | string
+  ecoqos_disabled?: boolean
   client_build?: string
   exe_path?: string
   os?: string
@@ -74,6 +84,18 @@ export interface StatusSnapshot {
   goroutines?: number
   heap_mb?: number
   udp_flows?: number
+  tcp_flows?: number
+  active_conns?: number
+  upload_bytes?: number
+  download_bytes?: number
+  upload_bps?: number
+  download_bps?: number
+  traffic_history?: TrafficSample[]
+  direct_upload_bytes?: number
+  direct_download_bytes?: number
+  direct_active_conns?: number
+  mitm_running?: boolean
+  mitm_tapped_count?: number
   faults?: FaultItem[]
 }
 
@@ -93,6 +115,9 @@ export interface InboundSnapshot {
   port?: string
   network?: string
   security?: string
+  kind?: 'proxy' | 'mapping' | 'tun' | 'reverse' | 'internal' | 'other'
+  target?: string
+  route_outbound?: string
 }
 
 export interface OutboundSnapshot {
@@ -104,6 +129,9 @@ export interface OutboundSnapshot {
   network?: string
   security?: string
   remote: boolean
+  upload_bytes?: number
+  download_bytes?: number
+  active_conns?: number
 }
 
 export interface OutboundReach {
@@ -811,6 +839,18 @@ export async function uninstallAutostart(): Promise<AutostartStatus> {
   return data
 }
 
+export type ProcessPriorityLevel = 'high' | 'above_normal' | 'normal'
+
+export async function setProcessPriority(priority: ProcessPriorityLevel): Promise<{
+  ok: boolean
+  priority: ProcessPriorityLevel
+  current: string
+  ecoqos_disabled: boolean
+}> {
+  const { data } = await api.post('/process/priority', { priority })
+  return data
+}
+
 export async function relaunchAutostart(): Promise<AutostartStatus> {
   const { data } = await api.post<AutostartStatus>('/autostart/relaunch')
   return data
@@ -845,5 +885,152 @@ export async function flushDomainRouteRequests(): Promise<{ flushed: number; ite
   const { data } = await api.post<{ flushed: number; items: DomainRouteRequestItem[]; error?: string }>(
     '/domain-route-requests/flush',
   )
+  return data
+}
+
+export interface TunTopology {
+  tun_enabled: boolean
+  tun_use: boolean
+  owner_key?: string
+  bind_interface?: string
+  tun_ipv4?: string
+  routing_mode: 'whitelist' | 'blacklist' | 'inactive'
+  catch_all_outbound?: string
+  primary_proxy_outbound?: string
+  bypass: {
+    rocket_server: boolean
+    rocket_hosts?: string[]
+    lan: boolean
+    loopback: boolean
+    cn_dns_hosts?: string[]
+    outbound_hosts_count: number
+    extra_hosts?: string[]
+    true_resolve_domains_count: number
+  }
+  dns: {
+    query_strategy: string
+    fakedns_pool: string
+    cn_resolvers: string[]
+    fakedns_domains_count: number
+    fakedns_sample?: string[]
+    remote_resolver?: string
+    remote_via_proxy: boolean
+  }
+  rules_summary: {
+    proxy_rule_count: number
+    proxy_domain_tokens: number
+    direct_rule_count: number
+    block_quic: boolean
+    outbounds_used?: string[]
+  }
+}
+
+export async function fetchTunTopology(): Promise<TunTopology> {
+  const { data } = await api.get<TunTopology>('/tun/topology')
+  return data
+}
+
+export interface FlowEntrypoint {
+  id: string
+  server_key: string
+  tag: string
+  protocol: string
+  kind: 'tun' | 'proxy' | 'mapping' | 'reverse' | 'internal' | 'other'
+  listen?: string
+  fixed_target?: string
+  default_network?: 'tcp' | 'udp'
+  is_tun_owner?: boolean
+  preview?: boolean
+}
+
+export type FlowNodeTone =
+  | 'inbound'
+  | 'bypass'
+  | 'rewrite'
+  | 'dns'
+  | 'route'
+  | 'loopback'
+  | 'mitm'
+  | 'proxy'
+  | 'direct'
+  | 'block'
+  | 'egress'
+
+export interface FlowTraceNode {
+  id: string
+  stage: string
+  title: string
+  subtitle?: string
+  badges?: string[]
+  tone: FlowNodeTone
+}
+
+export interface FlowEvaluatedRule {
+  index: number
+  hop: number
+  inbound_filter: string
+  condition: string
+  outbound_tag: string
+  matched: boolean
+  skip_reason?: string
+}
+
+export interface FlowTraceRequest {
+  server_key?: string
+  inbound_tag?: string
+  target?: string
+  network?: 'tcp' | 'udp'
+  port?: number
+  resolve_ip?: boolean
+}
+
+export interface FlowTraceResponse {
+  server_key: string
+  inbound_tag: string
+  input: string
+  effective_host: string
+  effective_port: number
+  network: 'tcp' | 'udp'
+  is_ip: boolean
+  resolved_ips?: string[]
+  final_kind: 'bypass' | 'direct' | 'proxy' | 'block' | 'dns'
+  final_outbound?: string
+  summary: string
+  source: 'live_router' | 'static_rules'
+  elapsed_us: number
+  nodes: FlowTraceNode[]
+  rules?: FlowEvaluatedRule[]
+}
+
+export async function fetchFlowEntrypoints(): Promise<FlowEntrypoint[]> {
+  const { data } = await api.get<{ items: FlowEntrypoint[] }>('/flow/entrypoints')
+  return data.items ?? []
+}
+
+export async function traceFlow(req: FlowTraceRequest): Promise<FlowTraceResponse> {
+  const { data } = await api.post<FlowTraceResponse>('/flow/trace', req)
+  return data
+}
+
+export type LogCategory = 'error' | 'tun' | 'dns' | 'perf' | 'system'
+
+export interface LogTailLine {
+  raw: string
+  time?: string
+  message: string
+  category: LogCategory
+}
+
+export interface LogTailResponse {
+  file_path: string
+  file_size: number
+  truncated: boolean
+  suppressed_total: number
+  dropped_total: number
+  lines: LogTailLine[]
+}
+
+export async function fetchLogTail(lines = 400): Promise<LogTailResponse> {
+  const { data } = await api.get<LogTailResponse>('/logs/tail', { params: { lines } })
   return data
 }

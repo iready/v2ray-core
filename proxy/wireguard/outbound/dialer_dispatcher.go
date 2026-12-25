@@ -160,9 +160,7 @@ type statCounterPacketReader struct {
 
 func (r *statCounterPacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	mb, err := r.reader.ReadMultiBuffer()
-	if r.connection.ReadCounter != nil {
-		r.connection.ReadCounter.Add(int64(mb.Len()))
-	}
+	r.connection.AccountRead(int(mb.Len()))
 	return mb, err
 }
 

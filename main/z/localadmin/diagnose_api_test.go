@@ -131,3 +131,14 @@ func TestCheckTunConfigAndOutbounds(t *testing.T) {
 		t.Fatalf("unexpected sys_proxy check: %+v", pr)
 	}
 }
+
+func TestCheckProcessPriority(t *testing.T) {
+	warn := checkProcessPriority(tunctl.TunDiagSnapshot{ProcessPriority: "BelowNormal", ProcessPriorityLow: true})
+	if !warn.OK || warn.Level != "warn" || !strings.Contains(warn.Detail, "BelowNormal") {
+		t.Fatalf("unexpected warn priority check: %+v", warn)
+	}
+	ok := checkProcessPriority(tunctl.TunDiagSnapshot{ProcessPriority: "High", ProcessPriorityLow: false})
+	if !ok.OK || ok.Level != "ok" || ok.Detail != "High" {
+		t.Fatalf("unexpected ok priority check: %+v", ok)
+	}
+}

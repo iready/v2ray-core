@@ -3,7 +3,9 @@
 package regService
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,19 +38,75 @@ func schtasks(args ...string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-// InstallAutoStart 注册登录自启计划任务（最高权限）。创建时需已提权，之后双击普通启动也可经任务提权拉起。
+func buildAutoStartTaskXML(exePath string) (string, error) {
+	var escaped bytes.Buffer
+	if err := xml.EscapeText(&escaped, []byte(exePath)); err != nil {
+		return "", fmt.Errorf("escape executable path: %w", err)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+    </Exec>
+  </Actions>
+</Task>
+`, escaped.String()), nil
+}
+
+// InstallAutoStart 注册登录自启计划任务（最高权限、Priority=4、不限运行时长、电池模式不停止）。
 func InstallAutoStart() error {
 	exe, err := execPathAbs()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
-	tr := `"` + exe + `"`
+	xmlBody, err := buildAutoStartTaskXML(exe)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp("", "rocket-task-*.xml")
+	if err != nil {
+		return fmt.Errorf("create temp task xml: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.WriteString(xmlBody); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp task xml: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp task xml: %w", err)
+	}
 	out, err := schtasks(
 		"/Create",
 		"/TN", autoStartTaskName,
-		"/TR", tr,
-		"/SC", "ONLOGON",
-		"/RL", "HIGHEST",
+		"/XML", tmpPath,
 		"/F",
 	)
 	if err != nil {

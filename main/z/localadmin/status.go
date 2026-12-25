@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
+	"github.com/v2fly/v2ray-core/v5/main/z/applog"
 	"github.com/v2fly/v2ray-core/v5/main/z/connlog"
+	"github.com/v2fly/v2ray-core/v5/main/z/mitmctl"
 	pb "github.com/v2fly/v2ray-core/v5/main/z/proto"
 	"github.com/v2fly/v2ray-core/v5/main/z/regService"
 	"github.com/v2fly/v2ray-core/v5/main/z/rocket"
@@ -53,18 +55,34 @@ type StatusSnapshot struct {
 	TunHijackPaused string                    `json:"tun_hijack_paused,omitempty"`
 	TunBindIface    string                    `json:"tun_bind_interface,omitempty"`
 	TunBindAuto     bool                      `json:"tun_bind_auto"`
-	Elevated        bool                      `json:"elevated"`
-	Autostart       bool                      `json:"autostart_installed"`
-	ClientBuild     string                    `json:"client_build,omitempty"`
+	Elevated              bool                      `json:"elevated"`
+	Autostart             bool                      `json:"autostart_installed"`
+	ProcessPriority       string                    `json:"process_priority,omitempty"`
+	ProcessPriorityLow    bool                      `json:"process_priority_low,omitempty"`
+	ProcessPriorityTarget string                    `json:"process_priority_target,omitempty"`
+	EcoQoSDisabled        bool                      `json:"ecoqos_disabled,omitempty"`
+	ClientBuild           string                    `json:"client_build,omitempty"`
 	ExePath         string                    `json:"exe_path,omitempty"`
 	OS              string                    `json:"os"`
 	Features        PlatformFeatures          `json:"features"`
 	Outbounds       []rocket.OutboundSnapshot `json:"outbounds"`
 	Inbounds        []rocket.InboundSnapshot  `json:"inbounds"`
-	Goroutines      int                       `json:"goroutines"`
-	HeapMB          uint64                    `json:"heap_mb"`
-	UDPFlows        int                       `json:"udp_flows"`
-	Faults          []connlog.Fault           `json:"faults"`
+	Goroutines          int                       `json:"goroutines"`
+	HeapMB              uint64                    `json:"heap_mb"`
+	UDPFlows            int                       `json:"udp_flows"`
+	TCPFlows            int                       `json:"tcp_flows"`
+	ActiveConns         int                       `json:"active_conns"`
+	UploadBytes         uint64                    `json:"upload_bytes"`
+	DownloadBytes       uint64                    `json:"download_bytes"`
+	UploadBPS           uint64                    `json:"upload_bps"`
+	DownloadBPS         uint64                    `json:"download_bps"`
+	TrafficHistory      []TrafficSample           `json:"traffic_history"`
+	DirectUploadBytes   uint64                    `json:"direct_upload_bytes"`
+	DirectDownloadBytes uint64                    `json:"direct_download_bytes"`
+	DirectActiveConns   int                       `json:"direct_active_conns"`
+	MitmRunning         bool                      `json:"mitm_running"`
+	MitmTappedCount     uint64                    `json:"mitm_tapped_count"`
+	Faults              []connlog.Fault           `json:"faults"`
 }
 
 // PlatformFeatures 管理后台按本机系统展示的能力开关。
@@ -135,11 +153,24 @@ func BuildStatus(rs *rocket.RS, cfg AgentConfig, rt rvstore.Runtime) StatusSnaps
 		OS:          runtime.GOOS,
 		Features:    platformFeatures(),
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	snap.ProcessPriority, snap.ProcessPriorityLow, snap.EcoQoSDisabled = tunctl.CurrentProcessPriority()
 	snap.Goroutines = runtime.NumGoroutine()
-	snap.HeapMB = ms.HeapInuse / (1 << 20)
+	snap.HeapMB = applog.HeapInuseMB()
 	snap.UDPFlows = singtun.LiveUDP()
+	snap.TCPFlows = int(singtun.LiveTCP.Load())
+	tel := currentTrafficTelemetry()
+	snap.ActiveConns = tel.activeConns
+	snap.UploadBytes = tel.upBytes
+	snap.DownloadBytes = tel.downBytes
+	snap.UploadBPS = tel.upBPS
+	snap.DownloadBPS = tel.downBPS
+	snap.TrafficHistory = tel.history
+	if snap.TrafficHistory == nil {
+		snap.TrafficHistory = []TrafficSample{}
+	}
+	mitmSt := mitmctl.Default().Status()
+	snap.MitmRunning = mitmSt.Running
+	snap.MitmTappedCount = mitmSt.TappedCount
 	snap.Faults = connlog.Faults()
 	if rs == nil {
 		return snap
@@ -178,7 +209,9 @@ func BuildStatus(rs *rocket.RS, cfg AgentConfig, rt rvstore.Runtime) StatusSnaps
 	hs := tunctl.HijackSnapshotNow()
 	snap.TunHijack = hs.Wanted
 	snap.TunHijackPaused = hs.Paused
-	snap.Outbounds = rocket.RemoteOnly(rocket.ListOutbounds(rs))
+	allOutbounds := rocket.ListOutbounds(rs)
+	snap.DirectUploadBytes, snap.DirectDownloadBytes, snap.DirectActiveConns = rocket.DirectTrafficSummary(allOutbounds)
+	snap.Outbounds = rocket.RemoteOnly(allOutbounds)
 	if snap.Outbounds == nil {
 		snap.Outbounds = []rocket.OutboundSnapshot{}
 	}

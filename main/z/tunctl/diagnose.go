@@ -73,6 +73,8 @@ type TunDiagSnapshot struct {
 	Port53Listeners     []string
 	Port53Conflict      string
 	HelperStatus        string
+	ProcessPriority     string
+	ProcessPriorityLow  bool
 	OSNotes             []string
 }
 

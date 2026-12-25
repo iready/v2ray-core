@@ -48,7 +48,7 @@ function formatDiagnoseLog(report: DiagnoseReport): string {
   return lines.join('\n')
 }
 
-export default function DiagnosePage() {
+export function DiagnoseSection({ embedded = false }: { embedded?: boolean }) {
   const [agentReady, setAgentReady] = useState(false)
   const [isLocalMode, setIsLocalMode] = useState(false)
   const [diagLoading, setDiagLoading] = useState(false)
@@ -123,14 +123,20 @@ export default function DiagnosePage() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">排查</h1>
-          <p className="text-muted-foreground mt-1 text-sm">
-            检测权限、TUN、路由、DNS 与代理连通性
+    <div className={embedded ? 'space-y-4' : 'mx-auto max-w-4xl space-y-4'}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {!embedded ? (
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight">排查</h1>
+            <p className="text-muted-foreground mt-0.5 text-sm">
+              检测权限、TUN、路由、DNS 与代理连通性
+            </p>
+          </div>
+        ) : (
+          <p className="text-muted-foreground text-sm">
+            检测权限、TUN、路由、DNS、进程优先级与代理连通性
           </p>
-        </div>
+        )}
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => void handleDiagnose()} disabled={diagLoading} variant="secondary">
             <Stethoscope className={diagLoading ? 'animate-pulse' : ''} />
@@ -190,4 +196,8 @@ export default function DiagnosePage() {
       </Card>
     </div>
   )
+}
+
+export default function DiagnosePage() {
+  return <DiagnoseSection />
 }

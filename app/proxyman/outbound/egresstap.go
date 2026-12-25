@@ -3,7 +3,7 @@ package outbound
 import (
 	"context"
 	gonet "net"
-	"sync"
+	"sync/atomic"
 
 	"github.com/v2fly/v2ray-core/v5/common/net"
 )
@@ -20,33 +20,36 @@ type EgressTapFunc func(
 	dialUpstream func(ctx context.Context, target net.Destination) (gonet.Conn, error),
 ) error
 
-type egressTapHook struct {
-	mu        sync.RWMutex
+type egressTapEntry struct {
 	shouldTap EgressTapPredicate
 	tap       EgressTapFunc
 }
 
-var globalEgressTap egressTapHook
+var globalEgressTap atomic.Pointer[egressTapEntry]
 
 // SetEgressTap 注册出站透明抓包钩子（单向依赖，避免 outbound 包反引 mitmctl）。
 func SetEgressTap(shouldTap EgressTapPredicate, tap EgressTapFunc) {
-	globalEgressTap.mu.Lock()
-	globalEgressTap.shouldTap = shouldTap
-	globalEgressTap.tap = tap
-	globalEgressTap.mu.Unlock()
+	if shouldTap == nil || tap == nil {
+		globalEgressTap.Store(nil)
+		return
+	}
+	globalEgressTap.Store(&egressTapEntry{
+		shouldTap: shouldTap,
+		tap:       tap,
+	})
 }
 
 // ClearEgressTap 清空出站透明抓包钩子。
 func ClearEgressTap() {
-	SetEgressTap(nil, nil)
+	globalEgressTap.Store(nil)
 }
 
 func getEgressTap() (EgressTapPredicate, EgressTapFunc) {
-	globalEgressTap.mu.RLock()
-	should := globalEgressTap.shouldTap
-	tap := globalEgressTap.tap
-	globalEgressTap.mu.RUnlock()
-	return should, tap
+	entry := globalEgressTap.Load()
+	if entry == nil {
+		return nil, nil
+	}
+	return entry.shouldTap, entry.tap
 }
 
 type egressTapBypassKey struct{}

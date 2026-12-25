@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/netip"
 	"strconv"
@@ -401,7 +402,7 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	case dnsmessage.TypeAAAA:
 		ips, err = h.ipv6Lookup.LookupIPv6(domain)
 	}
-	if d := time.Since(lookupAt); d >= 300*time.Millisecond || err != nil {
+	if d := time.Since(lookupAt); d >= 300*time.Millisecond || (err != nil && !errors.Is(err, dns.ErrEmptyResponse)) {
 		applog.LimitedPrintf("dns:"+qType.String()+":"+domain, "dns %s %s 用时 %s ips=%d err=%v", domain, qType, d.Round(time.Millisecond), len(ips), err)
 	}
 

@@ -71,6 +71,14 @@ func (s *Store) SaveRuntime(rt rvstore.Runtime) error {
 	return s.inner.SaveRuntime(rt)
 }
 
+func (s *Store) LoadProcessPriority() string {
+	return s.inner.LoadProcessPriority()
+}
+
+func (s *Store) SaveProcessPriority(priority string) error {
+	return s.inner.SaveProcessPriority(priority)
+}
+
 func (s *Store) RVStore() *rvstore.Store {
 	return s.inner
 }
