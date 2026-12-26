@@ -30,12 +30,12 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
+import { syncEditableServersCount } from "@/lib/editable-servers-store";
 import {
   apiErrorMessage,
   fetchMyEditableServer,
   fetchMyEditableServers,
   fetchStatus,
-  fetchTunProfile,
   saveMyEditableServer,
   type EditableServerDocument,
   type EditableServerSaveResult,
@@ -45,7 +45,6 @@ import {
   addDirectCIDR,
   addDirectDomain,
   addStep,
-  addTunTemplate,
   appendProxyOutbound,
   asObject,
   moveStep,
@@ -170,10 +169,6 @@ export default function ServersPage() {
   const [quickDomain, setQuickDomain] = useState("");
   const [quickCidr, setQuickCidr] = useState("");
   const [agentMode, setAgentMode] = useState<"remote" | "local" | null>(null);
-  const [tunDefaults, setTunDefaults] = useState<{
-    ipv4?: string;
-    prefix?: number;
-  }>({});
 
   const dirty = useMemo(() => {
     if (!doc || !draft) return false;
@@ -184,29 +179,26 @@ export default function ServersPage() {
     setLoadingRows(true);
     setError("");
     try {
-      const [status, tunProf] = await Promise.all([
-        fetchStatus().catch(() => null),
-        fetchTunProfile().catch(() => null),
-      ]);
-      if (tunProf) {
-        setTunDefaults({
-          ipv4: tunProf.default_tun_ipv4,
-          prefix: tunProf.default_tun_prefix,
-        });
-      }
+      const status = await fetchStatus().catch(() => null);
       if (status?.mode === "local") {
         setAgentMode("local");
         setRows([]);
         setDoc(null);
         setDraft(null);
+        syncEditableServersCount(0, "local");
         return;
       }
       setAgentMode("remote");
       const res = await fetchMyEditableServers();
-      setRows(res.rows || []);
+      const nextRows = res.rows || [];
+      setRows(nextRows);
+      syncEditableServersCount(
+        nextRows.length,
+        status ? `${status.addr ?? ""}|${status.token_version ?? 0}` : undefined,
+      );
       setOwner(res.owner || null);
       setActiveId((id) =>
-        res.rows?.some((r) => r.id === id) ? id : res.rows?.[0]?.id || "",
+        nextRows.some((r) => r.id === id) ? id : nextRows[0]?.id || "",
       );
     } catch (e: unknown) {
       setError(apiErrorMessage(e, "加载服务端列表失败"));
@@ -615,6 +607,53 @@ export default function ServersPage() {
   if (loadingRows)
     return <p className="text-muted-foreground text-sm">加载中...</p>;
 
+  if (rows.length === 0) {
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">
+              我的服务配置
+            </h1>
+            <p className="text-muted-foreground mt-1 text-sm">
+              当前连接账号下未分配可自助管理的服务端实例
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void loadRows()}
+            disabled={loadingRows}
+          >
+            <RefreshCw className={cn(loadingRows && "animate-spin")} />
+            刷新
+          </Button>
+        </div>
+        <Card>
+          <CardContent className="space-y-3 pt-6">
+            <p className="text-muted-foreground text-sm">
+              当前账号暂无可编辑的远端 Server 实例。本地代理与分流开关请在「TUN 与分流」中管理，连接 Token 或本地模式切换请在「设置与排查」中操作。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                to="/tun"
+                className="border-border bg-background hover:bg-muted inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors"
+              >
+                前往 TUN 与分流
+              </Link>
+              <Link
+                to="/settings"
+                className="border-border bg-background hover:bg-muted inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors"
+              >
+                前往设置与排查
+              </Link>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   const stageSummary = stages.find((s) => s.id === stage)?.summary || "";
 
   return (
@@ -962,167 +1001,164 @@ export default function ServersPage() {
 
         {/* 右：检视器 */}
         <Card className="h-fit lg:sticky lg:top-16">
-          <CardHeader className="space-y-1 pb-2">
-            <CardDescription>
-              {index == null
-                ? `${STAGE_LABEL[stage]}设置`
-                : `${STAGE_LABEL[stage]} · 条目 ${index + 1}`}
-            </CardDescription>
-            <CardTitle className="truncate text-sm">
-              {index == null
-                ? stageSummary || "阶段设置"
-                : steps.find((s) => s.index === index)?.label || "条目"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {/* 阶段级设置（未选中条目时显示） */}
-            {index == null && stage === "route" ? (
-              <div className="space-y-1">
-                <span className="text-muted-foreground text-[11px]">
-                  域名解析策略
-                </span>
-                <Select
-                  className="h-8 text-xs"
-                  value={draft?.routing?.domainStrategy || "AsIs"}
-                  onChange={(e) =>
-                    draft && commit(setRoutingStrategy(draft, e.target.value))
-                  }
-                >
-                  {["AsIs", "IPIfNonMatch", "IPOnDemand"].map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            ) : null}
-            {index == null && stage === "dns" ? (
-              <div className="space-y-1">
-                <span className="text-muted-foreground text-[11px]">
-                  查询策略 queryStrategy
-                </span>
-                <Select
-                  className="h-8 text-xs"
-                  value={draft?.dns?.queryStrategy || "UseIPv4"}
-                  onChange={(e) =>
-                    draft && commit(setDNSStrategy(draft, e.target.value))
-                  }
-                >
-                  {["UseIPv4", "UseIPv6", "UseIP"].map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            ) : null}
-            {index == null && stage === "in" ? (
-              hasTun ? (
-                <div className="space-y-2">
-                  <p className="text-muted-foreground text-xs">
-                    已配置 TUN 模板
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => draft && commit(removeTunTemplate(draft))}
-                  >
-                    <Trash2 className="size-3" />
-                    移除 TUN
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() =>
-                    draft && commit(addTunTemplate(draft, tunDefaults))
-                  }
-                >
-                  <Plus className="size-3" />
-                  添加 TUN 模板
-                </Button>
-              )
-            ) : null}
-
-            {index != null && current ? (
-              <>
-                {stage === "in" ? (
-                  <InboundForm
-                    item={current as V2flyInbound}
-                    onPatch={onInbound}
-                  />
-                ) : stage === "dns" ? (
-                  <DnsForm
-                    item={current as V2flyDnsServerEntry}
-                    onPatch={onDnsPatch}
-                  />
-                ) : stage === "route" ? (
-                  <RuleForm
-                    item={current as V2flyRouteRule}
-                    outboundTags={outboundTags}
-                    onPatch={onRule}
-                  />
-                ) : stage === "out" ? (
-                  <OutboundForm
-                    item={current as V2flyOutbound}
-                    onPatch={onOutbound}
-                  />
-                ) : (
-                  <ReverseForm
-                    item={current as Record<string, unknown>}
-                    tone={stage}
-                    onPatch={onReverse}
-                  />
-                )}
-
-                <div className="flex items-center gap-1.5 border-t pt-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7"
-                    onClick={() => onMove(-1)}
-                    disabled={index === 0 || stage === "rev"}
-                  >
-                    <ArrowDown className="size-3 rotate-180" />
-                    上移
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7"
-                    onClick={() => onMove(1)}
-                    disabled={index >= steps.length - 1 || stage === "rev"}
-                  >
-                    <ArrowDown className="size-3" />
-                    下移
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="text-destructive ml-auto h-7"
-                    onClick={() => {
-                      if (!window.confirm("删除该条目？")) return;
-                      onRemove();
-                    }}
-                  >
-                    <Trash2 className="size-3" />
-                    删除
-                  </Button>
-                </div>
-              </>
-            ) : index == null && stage !== "raw" ? (
+          {!draft ? (
+            <CardContent className="pt-6">
               <p className="text-muted-foreground text-xs">
-                点中间画布里的条目进行编辑，或点「{ADD_LABEL[stage]}」新建。
+                请先在左侧选择实例
               </p>
-            ) : null}
+            </CardContent>
+          ) : (
+            <>
+              <CardHeader className="space-y-1 pb-2">
+                <CardDescription>
+                  {index == null
+                    ? `${STAGE_LABEL[stage]}设置`
+                    : `${STAGE_LABEL[stage]} · 条目 ${index + 1}`}
+                </CardDescription>
+                <CardTitle className="truncate text-sm">
+                  {index == null
+                    ? stageSummary || "阶段设置"
+                    : steps.find((s) => s.index === index)?.label || "条目"}
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {/* 阶段级设置（未选中条目时显示） */}
+                {index == null && stage === "route" ? (
+                  <div className="space-y-1">
+                    <span className="text-muted-foreground text-[11px]">
+                      域名解析策略
+                    </span>
+                    <Select
+                      className="h-8 text-xs"
+                      value={draft.routing?.domainStrategy || "AsIs"}
+                      onChange={(e) =>
+                        commit(setRoutingStrategy(draft, e.target.value))
+                      }
+                    >
+                      {["AsIs", "IPIfNonMatch", "IPOnDemand"].map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                ) : null}
+                {index == null && stage === "dns" ? (
+                  <div className="space-y-1">
+                    <span className="text-muted-foreground text-[11px]">
+                      查询策略 queryStrategy
+                    </span>
+                    <Select
+                      className="h-8 text-xs"
+                      value={draft.dns?.queryStrategy || "UseIPv4"}
+                      onChange={(e) =>
+                        commit(setDNSStrategy(draft, e.target.value))
+                      }
+                    >
+                      {["UseIPv4", "UseIPv6", "UseIP"].map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                ) : null}
+                {index == null && stage === "in" && hasTun ? (
+                  <div className="space-y-2">
+                    <p className="text-muted-foreground text-xs">
+                      该远端配置含历史 TUN 字段（本地 TUN 已由「TUN 与分流」统一接管）
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => commit(removeTunTemplate(draft))}
+                    >
+                      <Trash2 className="size-3" />
+                      移除 TUN 字段
+                    </Button>
+                  </div>
+                ) : null}
 
-            {doc ? (
-              <p className="text-muted-foreground border-t pt-2 text-[11px]">
-                基线 v{doc.version} · 保存后推送到在线实例
-              </p>
-            ) : null}
-          </CardContent>
+                {index != null && current ? (
+                  <>
+                    {stage === "in" ? (
+                      <InboundForm
+                        item={current as V2flyInbound}
+                        onPatch={onInbound}
+                      />
+                    ) : stage === "dns" ? (
+                      <DnsForm
+                        item={current as V2flyDnsServerEntry}
+                        onPatch={onDnsPatch}
+                      />
+                    ) : stage === "route" ? (
+                      <RuleForm
+                        item={current as V2flyRouteRule}
+                        outboundTags={outboundTags}
+                        onPatch={onRule}
+                      />
+                    ) : stage === "out" ? (
+                      <OutboundForm
+                        item={current as V2flyOutbound}
+                        onPatch={onOutbound}
+                      />
+                    ) : (
+                      <ReverseForm
+                        item={current as Record<string, unknown>}
+                        tone={stage}
+                        onPatch={onReverse}
+                      />
+                    )}
+
+                    <div className="flex items-center gap-1.5 border-t pt-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7"
+                        onClick={() => onMove(-1)}
+                        disabled={index === 0 || stage === "rev"}
+                      >
+                        <ArrowDown className="size-3 rotate-180" />
+                        上移
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7"
+                        onClick={() => onMove(1)}
+                        disabled={index >= steps.length - 1 || stage === "rev"}
+                      >
+                        <ArrowDown className="size-3" />
+                        下移
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="text-destructive ml-auto h-7"
+                        onClick={() => {
+                          if (!window.confirm("删除该条目？")) return;
+                          onRemove();
+                        }}
+                      >
+                        <Trash2 className="size-3" />
+                        删除
+                      </Button>
+                    </div>
+                  </>
+                ) : index == null && stage !== "raw" ? (
+                  <p className="text-muted-foreground text-xs">
+                    点中间画布里的条目进行编辑，或点「{ADD_LABEL[stage]}」新建。
+                  </p>
+                ) : null}
+
+                {doc ? (
+                  <p className="text-muted-foreground border-t pt-2 text-[11px]">
+                    基线 v{doc.version} · 保存后推送到在线实例
+                  </p>
+                ) : null}
+              </CardContent>
+            </>
+          )}
         </Card>
       </div>
     </div>

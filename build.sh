@@ -96,7 +96,7 @@ print_usage() {
 
   --os <target>         目标平台: windows（默认）| darwin | linux | all
   -r, --reuse-last      沿用上次/默认构建选择，全程无提问
-  --install-startup     Windows：编完后覆盖 Startup\rocket.exe、拉起、等后台就绪
+  --install-startup     Windows：编完后安装到 ~/.rv/bin/rocket.exe、注册提权计划任务并重启校验
   -h, --help            显示此帮助
 
 示例:
@@ -192,12 +192,11 @@ rocket_exe_running() {
 
 # 准备覆盖目标 exe 前停止本机 rocket.exe，并确认文件锁已释放。
 stop_running_rocket_exe() {
-  local f="${1:-}"
   echo "结束本机 rocket.exe ..."
   if rocket_exe_running; then
     win32 taskkill.exe /F /IM rocket.exe /T >/dev/null 2>&1 || true
   fi
-  local i
+  local i f
   for i in $(seq 1 30); do
     rocket_exe_running || break
     sleep 1
@@ -206,59 +205,65 @@ stop_running_rocket_exe() {
     echo "rocket.exe 仍在运行，无法覆盖" >&2
     exit 1
   fi
-  [[ -n "$f" && -f "$f" ]] || return 0
-  for i in $(seq 1 20); do
-    if mv -f "$f" "$f.unlock" 2>/dev/null; then
-      mv -f "$f.unlock" "$f" || return 1
-      return 0
-    fi
-    echo "$f 仍被占用 (${i}s)"
-    sleep 1
+  for f in "$@"; do
+    [[ -n "$f" && -f "$f" ]] || continue
+    for i in $(seq 1 20); do
+      if mv -f "$f" "$f.unlock" 2>/dev/null; then
+        mv -f "$f.unlock" "$f" || return 1
+        break
+      fi
+      echo "$f 仍被占用 (${i}s)"
+      sleep 1
+      if [[ $i -eq 20 ]]; then
+        echo "$f 仍被占用，无法覆盖" >&2
+        exit 1
+      fi
+    done
   done
-  echo "$f 仍被占用，无法覆盖" >&2
-  exit 1
 }
 
 install_windows_startup() {
   local src="$SCRIPT_DIR/build/rocket.exe"
+  local home_dir
+  home_dir="$(cygpath -u "${USERPROFILE:-$HOME}" 2>/dev/null || printf '%s' "$HOME")"
+  local dest="$home_dir/.rv/bin/rocket.exe"
   local startup_dir="${APPDATA}/Microsoft/Windows/Start Menu/Programs/Startup"
-  # 放进子目录：Startup 根目录里的 exe 会被登录直接拉起，带不上 -pprof。
-  local dest="$startup_dir/rocket/rocket.exe"
-  local dest_win dest_dir_win lnk_win bat bat_win ps ps_win status_json
+  local legacy_exe="$startup_dir/rocket/rocket.exe"
+  local dest_win dest_dir_win bat bat_win status_json started=0
   [[ -f "$src" ]] || { echo "缺少 $src" >&2; exit 1; }
   mkdir -p "$(dirname "$dest")" || exit 1
-  stop_running_rocket_exe "$dest"
+  stop_running_rocket_exe "$dest" "$legacy_exe"
   cp -f "$src" "$dest" || { echo "覆盖 $dest 失败" >&2; exit 1; }
-  rm -f "$startup_dir/rocket.exe"
+  rm -f "$startup_dir/rocket.lnk" "$startup_dir/rocket.exe"
+  rm -rf "$startup_dir/rocket"
   dest_win="$(cygpath -w "$dest")"
   dest_dir_win="$(cygpath -w "$(dirname "$dest")")"
-  lnk_win="$(cygpath -w "$startup_dir/rocket.lnk")"
   echo "已写入 $dest_win"
-  ps="${TEMP:-/tmp}/rocket-lnk-$$.ps1"
-  ps_win="$(cygpath -w "$ps")"
-  cat >"$ps" <<EOF
-\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$lnk_win')
-\$s.TargetPath = '$dest_win'
-\$s.Arguments = '-pprof 127.0.0.1:6060'
-\$s.WorkingDirectory = '$dest_dir_win'
-\$s.Save()
-EOF
-  MSYS_NO_PATHCONV=1 "$(windows_sys32)/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -File "$ps_win" || {
-    rm -f "$ps"
-    echo "创建快捷方式失败" >&2
-    exit 1
-  }
-  rm -f "$ps"
-  # 用 bat 拉起：Git Bash 直接 cmd /c start 会把引号吃成找 \\；/D 保持工作目录与快捷方式一致，追加而不是覆写 PATH。
-  bat="${TEMP:-/tmp}/rocket-start-$$.bat"
-  bat_win="$(cygpath -w "$bat")"
-  printf '@echo off\r\nset "PATH=%%SystemRoot%%\\System32;%%SystemRoot%%\\System32\\Wbem;%%SystemRoot%%\\System32\\WindowsPowerShell\\v1.0;%%PATH%%"\r\nstart "" /D "%s" "%s" -pprof 127.0.0.1:6060\r\n' "$dest_dir_win" "$dest_win" >"$bat"
-  win32 cmd.exe /c "$bat_win" || {
+
+  if "$dest" -install-autostart; then
+    echo "已注册提权计划任务 RocketClient"
+    if MSYS_NO_PATHCONV=1 "$(windows_sys32)/schtasks.exe" /Run /TN RocketClient >/dev/null 2>&1; then
+      started=1
+    else
+      echo "警告: schtasks /Run /TN RocketClient 失败，回退为直接拉起" >&2
+    fi
+  else
+    echo "警告: 注册 RocketClient 计划任务失败（可能非管理员权限），回退为直接拉起" >&2
+  fi
+
+  if [[ $started -eq 0 ]]; then
+    # 用 bat 拉起：Git Bash 直接 cmd /c start 会把引号吃成找 \\；/D 保持工作目录一致。
+    bat="${TEMP:-/tmp}/rocket-start-$$.bat"
+    bat_win="$(cygpath -w "$bat")"
+    printf '@echo off\r\nset "PATH=%%SystemRoot%%\\System32;%%SystemRoot%%\\System32\\Wbem;%%SystemRoot%%\\System32\\WindowsPowerShell\\v1.0;%%PATH%%"\r\nstart "" /D "%s" "%s"\r\n' "$dest_dir_win" "$dest_win" >"$bat"
+    win32 cmd.exe /c "$bat_win" || {
+      rm -f "$bat"
+      echo "拉起 rocket.exe 失败" >&2
+      exit 1
+    }
     rm -f "$bat"
-    echo "拉起 rocket.exe 失败" >&2
-    exit 1
-  }
-  rm -f "$bat"
+  fi
+
   local i
   for i in $(seq 1 45); do
     status_json="$(curl --noproxy 127.0.0.1 -fsS --max-time 2 http://127.0.0.1:19527/api/status 2>/dev/null || true)"
@@ -593,7 +598,19 @@ if [[ $BUILD_FRONTEND -eq 1 ]]; then
   echo "构建 localadmin 前端..."
   (
     cd "$WEB_DIR" || exit 1
-    yarn install
+    deps_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      deps_hash="$(sha256sum package.json yarn.lock | sha256sum | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      deps_hash="$(shasum -a 256 package.json yarn.lock | shasum -a 256 | awk '{print $1}')"
+    fi
+    stamp_file="node_modules/.deps.sha256"
+    if [[ ! -d node_modules || -z "$deps_hash" || ! -f "$stamp_file" || "$(cat "$stamp_file" 2>/dev/null)" != "$deps_hash" ]]; then
+      yarn install --frozen-lockfile || yarn install
+      [[ -n "$deps_hash" ]] && printf '%s' "$deps_hash" >"$stamp_file"
+    else
+      echo "前端依赖未变化，跳过 yarn install。"
+    fi
     yarn build
   ) || {
     echo "前端构建失败。"

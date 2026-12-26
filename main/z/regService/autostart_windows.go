@@ -39,9 +39,12 @@ func schtasks(args ...string) ([]byte, error) {
 }
 
 func buildAutoStartTaskXML(exePath string) (string, error) {
-	var escaped bytes.Buffer
-	if err := xml.EscapeText(&escaped, []byte(exePath)); err != nil {
+	var escapedExe, escapedDir bytes.Buffer
+	if err := xml.EscapeText(&escapedExe, []byte(exePath)); err != nil {
 		return "", fmt.Errorf("escape executable path: %w", err)
+	}
+	if err := xml.EscapeText(&escapedDir, []byte(filepath.Dir(exePath))); err != nil {
+		return "", fmt.Errorf("escape working directory: %w", err)
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -74,10 +77,26 @@ func buildAutoStartTaskXML(exePath string) (string, error) {
   <Actions Context="Author">
     <Exec>
       <Command>%s</Command>
+      <WorkingDirectory>%s</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
-`, escaped.String()), nil
+`, escapedExe.String(), escapedDir.String()), nil
+}
+
+// cleanLegacyStartupItems 清理早期 Startup 文件夹自启残留，避免与计划任务双拉起冲突。
+func cleanLegacyStartupItems(currentExe string) {
+	appdata := strings.TrimSpace(os.Getenv("APPDATA"))
+	if appdata == "" {
+		return
+	}
+	startupDir := filepath.Join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+	_ = os.Remove(filepath.Join(startupDir, "rocket.lnk"))
+	_ = os.Remove(filepath.Join(startupDir, "rocket.exe"))
+	legacyDir := filepath.Join(startupDir, "rocket")
+	if currentExe == "" || !strings.EqualFold(filepath.Clean(filepath.Dir(currentExe)), filepath.Clean(legacyDir)) {
+		_ = os.RemoveAll(legacyDir)
+	}
 }
 
 // InstallAutoStart 注册登录自启计划任务（最高权限、Priority=4、不限运行时长、电池模式不停止）。
@@ -112,6 +131,7 @@ func InstallAutoStart() error {
 	if err != nil {
 		return fmt.Errorf("schtasks create: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
+	cleanLegacyStartupItems(exe)
 	return nil
 }
 
@@ -123,10 +143,12 @@ func UninstallAutoStart() error {
 		if strings.Contains(strings.ToLower(msg), "cannot find") ||
 			strings.Contains(msg, "不存在") ||
 			strings.Contains(msg, "cannot find the file") {
+			cleanLegacyStartupItems("")
 			return nil
 		}
 		return fmt.Errorf("schtasks delete: %w (%s)", err, msg)
 	}
+	cleanLegacyStartupItems("")
 	return nil
 }
 

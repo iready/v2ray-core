@@ -44,8 +44,10 @@ func ApplyTunOwnerDNSPolicy(raw string, profile rvstore.TunProfile) (string, err
 	tunTag := tunInboundTag(tun)
 	ensureDNSOutbound(doc)
 	ensureTunOwnerDNS(doc, profile)
-	ensureTunDNSInbound(doc)
-	ensureTunDNSForwardRule(doc)
+	if !singtun.HasFileDescriptorProvider() {
+		ensureTunDNSInbound(doc)
+		ensureTunDNSForwardRule(doc)
+	}
 	catchAllProxyTag := tunCatchAllProxyTag(doc, tunTag)
 	whitelistMode := catchAllProxyTag != ""
 	explicitRemote := strings.TrimSpace(profile.RemoteDNS) != ""
@@ -272,7 +274,7 @@ func ensureDNSOutbound(doc map[string]interface{}) {
 
 func ensureTunDNSInbound(doc map[string]interface{}) {
 	port := singtun.TunDNSForwardPort
-	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+	if runtime.GOOS == "windows" || (runtime.GOOS == "linux" && os.Geteuid() == 0) {
 		// Windows/Linux：系统 DNS=127.0.0.1，本机 :53 dokodemo 进 dns-out。
 		// Darwin 用 Helper :53→53535，dokodemo 仍在 53535。
 		port = 53

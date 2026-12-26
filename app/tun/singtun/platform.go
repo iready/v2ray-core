@@ -1,6 +1,7 @@
 package singtun
 
 import (
+	"errors"
 	"net/netip"
 	"sync"
 )
@@ -18,7 +19,36 @@ type Platform struct {
 var (
 	platformMu sync.Mutex
 	platform   Platform
+
+	fdProviderMu sync.RWMutex
+	fdProvider   func() (int, error)
 )
+
+// SetFileDescriptorProvider registers a callback that supplies an external TUN fd
+// (e.g. Android VpnService). It persists across takePlatform and ResetPlatform.
+func SetFileDescriptorProvider(fn func() (int, error)) {
+	fdProviderMu.Lock()
+	fdProvider = fn
+	fdProviderMu.Unlock()
+}
+
+// HasFileDescriptorProvider reports whether an external TUN fd provider is registered.
+func HasFileDescriptorProvider() bool {
+	fdProviderMu.RLock()
+	ok := fdProvider != nil
+	fdProviderMu.RUnlock()
+	return ok
+}
+
+func acquireProvidedFileDescriptor() (int, error) {
+	fdProviderMu.RLock()
+	fn := fdProvider
+	fdProviderMu.RUnlock()
+	if fn == nil {
+		return -1, errors.New("singtun: no file descriptor provider registered")
+	}
+	return fn()
+}
 
 func SetPlatform(cfg Platform) {
 	platformMu.Lock()

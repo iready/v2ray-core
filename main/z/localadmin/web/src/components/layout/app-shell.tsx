@@ -4,6 +4,7 @@ import { Activity, Loader2, Moon, Network, ScanSearch, Server, Settings2, Sun } 
 import { toast } from 'sonner'
 import { apiErrorMessage, disableTun, enableTun } from '@/api/client'
 import { formatRate } from '@/features/status/traffic-strip'
+import { useHasEditableServers } from '@/lib/editable-servers-store'
 import { refreshSharedStatus, useSharedStatus } from '@/lib/status-store'
 import { cn } from '@/lib/utils'
 
@@ -19,6 +20,7 @@ export function AppShell() {
   const { pathname } = useLocation()
   const wide = pathname.startsWith('/mitm')
   const { status } = useSharedStatus({ intervalMs: 5000 })
+  const hasEditableServers = useHasEditableServers(status)
   const [tunBusy, setTunBusy] = useState(false)
   const [dark, setDark] = useState<boolean>(() => document.documentElement.classList.contains('dark'))
 
@@ -66,7 +68,7 @@ export function AppShell() {
         >
           <nav className="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="主导航">
             {navItems
-              .filter((item) => !(mode === 'local' && item.to === '/servers'))
+              .filter((item) => item.to !== '/servers' || hasEditableServers)
               .map(({ to, label, icon: Icon, end }) => (
                 <NavLink
                   key={to}

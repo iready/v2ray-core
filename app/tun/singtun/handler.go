@@ -49,7 +49,10 @@ type Handler struct {
 	excludeSet    *prefixSet
 	hostIndex     *hostBypassIndex
 	tunAddrSet    map[netip.Addr]struct{}
+	userspaceOnly bool
 }
+
+func (h *Handler) SetUserspaceOnly(v bool) { h.userspaceOnly = v }
 
 func NewHandler(ctx context.Context, dispatcher routing.Dispatcher, router routing.Router, outboundManager outbound.Manager, policyManager policy.Manager, input ConfigInput, exclude []netip.Prefix, bypassHosts []string, tunAddrs []netip.Addr) *Handler {
 	tunSet := make(map[netip.Addr]struct{}, len(tunAddrs))
@@ -79,6 +82,9 @@ func (h *Handler) PrepareConnection(network string, source M.Socksaddr, destinat
 	}
 	// FakeDNS 池必须进 userspace（嗅探改写域名）；gvisor 对 ErrBypass 会 RST → connection refused。
 	if IsFakeDNSAddr(destAddr) {
+		return nil, nil
+	}
+	if h.userspaceOnly {
 		return nil, nil
 	}
 	if (destAddr.IsValid() && h.shouldBypass(destAddr)) || h.shouldBypassPreMatch(network, source, destination) {
@@ -361,7 +367,12 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 		buffer := singbuf.NewPacket()
 		defer buffer.Release()
 		_, _ = buffer.Write(packet.Payload.Bytes())
-		if err := conn.WritePacket(buffer, source); err == nil {
+		// gVisor UDPBackWriter.WritePacket 的第二个参数是回包源地址（即原远端 destination/packet.Source），传 client source 会被内核丢弃。
+		replyFrom := destinationToSocksaddr(packet.Source)
+		if !replyFrom.IsIP() {
+			replyFrom = destination
+		}
+		if err := conn.WritePacket(buffer, replyFrom); err == nil {
 			DownloadBytes.Add(uint64(packet.Payload.Len()))
 		}
 	}, idle)
@@ -433,7 +444,7 @@ func (h *Handler) withDNSHijack(ctx context.Context, dest v2net.Destination) con
 		return ctx
 	}
 	// 命中绕行计划的地址（用户配置的国内/内网 DNS 等）不强劫进 dns-out，避免回环死锁。
-	if dest.Address.Family().IsIP() {
+	if !h.userspaceOnly && dest.Address.Family().IsIP() {
 		if addr, ok := netip.AddrFromSlice(dest.Address.IP()); ok && h.shouldBypass(addr.Unmap()) {
 			return ctx
 		}
@@ -447,4 +458,15 @@ func socksaddrToTCPDestination(addr M.Socksaddr) v2net.Destination {
 
 func socksaddrToUDPDestination(addr M.Socksaddr) v2net.Destination {
 	return v2net.UDPDestination(v2net.IPAddress(addr.Addr.AsSlice()), v2net.Port(addr.Port))
+}
+
+func destinationToSocksaddr(dest v2net.Destination) M.Socksaddr {
+	if !dest.Address.Family().IsIP() {
+		return M.Socksaddr{}
+	}
+	addr, ok := netip.AddrFromSlice(dest.Address.IP())
+	if !ok {
+		return M.Socksaddr{}
+	}
+	return M.SocksaddrFrom(addr.Unmap(), uint16(dest.Port))
 }

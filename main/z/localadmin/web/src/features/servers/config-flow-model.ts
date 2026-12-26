@@ -751,47 +751,6 @@ export function dnsServerLine(s: V2flyDnsServerEntry): string {
     : String(item.address || "");
 }
 
-function parseIPv4Octets(ip?: string): number[] | null {
-  if (!ip) return null;
-  const parts = ip.trim().split(".");
-  if (parts.length !== 4) return null;
-  const octets = parts.map((p) => Number.parseInt(p, 10));
-  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-  return octets;
-}
-
-// TUN 模板开关与基础字段；默认地址从后端获取，不写死冲突私网段。
-export function addTunTemplate(
-  cfg: V2flyConfig,
-  defaults?: { ipv4?: string; prefix?: number },
-): V2flyConfig {
-  const next = cloneConfig(cfg);
-  next.services = { ...(next.services || {}) };
-  const octets = parseIPv4Octets(defaults?.ipv4);
-  const prefix =
-    typeof defaults?.prefix === "number" &&
-    defaults.prefix > 0 &&
-    defaults.prefix <= 32
-      ? defaults.prefix
-      : undefined;
-  const tun: Record<string, unknown> = {
-    name: "tun0",
-    tag: "tun-in",
-    mtu: 1500,
-    route_mode: "proxy_list",
-    sniffingSettings: {
-      enabled: true,
-      metadataOnly: true,
-      destinationOverride: ["fakedns", "http", "tls"],
-    },
-  };
-  if (octets) {
-    tun.ips = [prefix != null ? { ip: octets, prefix } : { ip: octets }];
-  }
-  next.services.tun = tun;
-  return next;
-}
-
 export function removeTunTemplate(cfg: V2flyConfig): V2flyConfig {
   const next = cloneConfig(cfg);
   if (next.services) {

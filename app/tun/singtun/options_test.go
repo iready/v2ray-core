@@ -20,3 +20,22 @@ func TestBuildOptionsFixedIPRoute2Indexes(t *testing.T) {
 		t.Fatalf("IPRoute2AutoRedirectFallbackRuleIndex=%d", opts.IPRoute2AutoRedirectFallbackRuleIndex)
 	}
 }
+
+func TestBuildOptionsWithFileDescriptorProvider(t *testing.T) {
+	t.Cleanup(func() { SetFileDescriptorProvider(nil) })
+	SetFileDescriptorProvider(func() (int, error) { return 42, nil })
+
+	opts, stack, _, _, _ := BuildOptions(ConfigInput{})
+	if stack != "gvisor" {
+		t.Fatalf("stack=%q want %q", stack, "gvisor")
+	}
+	if !opts.EXP_ExternalConfiguration {
+		t.Fatalf("EXP_ExternalConfiguration=false want true")
+	}
+	if opts.AutoRoute {
+		t.Fatalf("AutoRoute=true want false")
+	}
+	if opts.StrictRoute {
+		t.Fatalf("StrictRoute=true want false")
+	}
+}

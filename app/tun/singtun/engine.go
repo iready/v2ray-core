@@ -32,15 +32,29 @@ type Engine struct {
 }
 
 func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, handler *Handler) (*Engine, error) {
+	if opts.FileDescriptor <= 0 && HasFileDescriptorProvider() {
+		fd, err := acquireProvidedFileDescriptor()
+		if err != nil {
+			return nil, err
+		}
+		opts.FileDescriptor = fd
+		opts.EXP_ExternalConfiguration = true
+		opts.AutoRoute = false
+		opts.StrictRoute = false
+		stackName = "gvisor"
+	}
 	if err := attachInterfaceMonitors(&opts); err != nil {
 		return nil, err
 	}
-	if opts.InterfaceFinder == nil {
+	if opts.InterfaceFinder == nil && needsInterfaceMonitor(opts) {
 		if err := EnsureStandaloneMonitor(); err != nil {
 			detachInterfaceMonitors()
 			return nil, err
 		}
 		opts.InterfaceFinder = CurrentInterfaceFinder()
+	}
+	if handler != nil && (stackName == "gvisor" || opts.FileDescriptor > 0) {
+		handler.SetUserspaceOnly(true)
 	}
 	at := time.Now()
 	tunIf, err := stun.New(opts)

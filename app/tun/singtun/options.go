@@ -49,9 +49,13 @@ func BuildOptions(input ConfigInput) (stun.Options, string, ConfigInput, []netip
 	}
 
 	route4, route6 := cidrListToRoutePrefixes(input.Routes)
+	externalFD := platform.FileDescriptor > 0 || HasFileDescriptorProvider()
 	autoRoute := platform.AutoRoute
-	if !platform.ExternalConfiguration && platform.FileDescriptor == 0 && (len(route4) > 0 || len(route6) > 0) {
+	if !externalFD && !platform.ExternalConfiguration && (len(route4) > 0 || len(route6) > 0) {
 		autoRoute = true
+	}
+	if externalFD {
+		autoRoute = false
 	}
 
 	exclude := MergeRouteExcludes(platform.RouteExcludeAddresses)
@@ -67,9 +71,9 @@ func BuildOptions(input ConfigInput) (stun.Options, string, ConfigInput, []netip
 		Inet6RouteExcludeAddress: filterPrefixes(exclude, func(p netip.Prefix) bool { return p.Addr().Is6() }),
 		AutoRoute:                autoRoute,
 		// Windows StrictRoute 走 WFP，与出站 bindToDevice 叠用会黑洞回程；路由排除 + bind 已足够防环。
-		StrictRoute:               autoRoute && runtime.GOOS != "windows",
+		StrictRoute:               !externalFD && autoRoute && runtime.GOOS != "windows",
 		FileDescriptor:            platform.FileDescriptor,
-		EXP_ExternalConfiguration: platform.ExternalConfiguration || platform.FileDescriptor > 0,
+		EXP_ExternalConfiguration: externalFD || platform.ExternalConfiguration,
 		Logger:                    nopLogger{},
 		// Linux auto_route：显式使用 sing-tun 默认 ip rule 优先级 9000-9010 与路由表 2022。
 		// 不设时为 0：规则落在优先级 0（与内核 "0: from all lookup local" 同级），而 sing-tun
@@ -90,7 +94,15 @@ func BuildOptions(input ConfigInput) (stun.Options, string, ConfigInput, []netip
 		}
 	}
 
-	return opts, defaultStack, input, exclude, append([]string(nil), platform.BypassHosts...)
+	stack := defaultStack
+	if externalFD {
+		opts.AutoRoute = false
+		opts.StrictRoute = false
+		opts.EXP_ExternalConfiguration = true
+		stack = "gvisor"
+	}
+
+	return opts, stack, input, exclude, append([]string(nil), platform.BypassHosts...)
 }
 
 func cidrListToInterfacePrefixes(cidrs []*routercommon.CIDR) (inet4, inet6 []netip.Prefix) {
