@@ -166,10 +166,10 @@ func hasTunFakeDNSProxyRule(rules []interface{}, tunTag, proxyTag string) bool {
 		if asString(rule["outboundTag"]) != proxyTag {
 			continue
 		}
-		if rule["domain"] != nil || rule["domains"] != nil {
+		if ruleHasDomainConstraint(rule) {
 			continue
 		}
-		if asString(rule["port"]) != "" || asString(rule["network"]) != "" {
+		if portAsString(rule["port"]) != "" || asString(rule["network"]) != "" {
 			continue
 		}
 		if ruleHasIP(rule, tunFakeDNSPool) && ruleIPCount(rule) == 1 {
@@ -209,11 +209,12 @@ func indexTunCatchAll(rules []interface{}, tunTag string) int {
 		if !ruleMatchesInbound(rule, tunTag) {
 			continue
 		}
-		if rule["domain"] != nil || rule["domains"] != nil || rule["ip"] != nil ||
-			rule["protocol"] != nil || rule["source"] != nil || rule["user"] != nil || rule["attrs"] != nil {
+		if ruleHasDomainConstraint(rule) || ruleHasIPConstraint(rule) ||
+			hasRuleListOrMapValue(rule["protocol"]) || hasRuleListOrMapValue(rule["source"]) ||
+			hasRuleListOrMapValue(rule["user"]) || hasRuleListOrMapValue(rule["attrs"]) {
 			continue
 		}
-		if asString(rule["port"]) != "" || asString(rule["sourcePort"]) != "" || asString(rule["network"]) != "" {
+		if portAsString(rule["port"]) != "" || portAsString(rule["sourcePort"]) != "" || asString(rule["network"]) != "" {
 			continue
 		}
 		return i
@@ -272,10 +273,10 @@ func hasTunCatchAllDirect(rules []interface{}, tunTag, directTag string) bool {
 		if asString(rule["outboundTag"]) != directTag {
 			continue
 		}
-		if rule["domain"] != nil || rule["domains"] != nil || rule["ip"] != nil {
+		if ruleHasDomainConstraint(rule) || ruleHasIPConstraint(rule) {
 			continue
 		}
-		if asString(rule["port"]) != "" || asString(rule["network"]) != "" {
+		if portAsString(rule["port"]) != "" || portAsString(rule["sourcePort"]) != "" || asString(rule["network"]) != "" {
 			continue
 		}
 		return true
@@ -352,7 +353,7 @@ func TunRoutesForeignIPToProxy(raw string) bool {
 		hasDomain := ruleHasDomainConstraint(rule)
 		hasIP := ruleHasIPConstraint(rule)
 		netStr := strings.ToLower(strings.TrimSpace(asString(rule["network"])))
-		portStr := strings.TrimSpace(asString(rule["port"]))
+		portStr := strings.TrimSpace(portAsString(rule["port"]))
 
 		if !hasDomain && !hasIP && netStr == "" && portStr == "" {
 			return isProxy
@@ -531,7 +532,7 @@ func isTunQUICRule(rule map[string]interface{}, tunTag string) bool {
 	if !strings.EqualFold(asString(rule["network"]), "udp") {
 		return false
 	}
-	return asString(rule["port"]) == "443"
+	return portAsString(rule["port"]) == "443"
 }
 
 func hasTunQUICBlockRule(rules []interface{}, tunTag string) bool {
@@ -905,4 +906,39 @@ func routingReferencesTag(doc map[string]interface{}, tag string) bool {
 func asString(v interface{}) string {
 	s, _ := v.(string)
 	return s
+}
+
+func portAsString(v interface{}) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return strconv.Itoa(int(x))
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	default:
+		return ""
+	}
+}
+
+func hasRuleListOrMapValue(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []interface{}:
+		return len(x) > 0
+	case []string:
+		return len(x) > 0
+	case map[string]interface{}:
+		return len(x) > 0
+	default:
+		return true
+	}
 }

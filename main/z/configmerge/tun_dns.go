@@ -452,7 +452,7 @@ func hasTunNTPDirectRule(rules []interface{}, tunTag, directTag string) bool {
 		if !ruleMatchesInbound(rule, tunTag) {
 			continue
 		}
-		if asString(rule["port"]) != "123" {
+		if portAsString(rule["port"]) != "123" {
 			continue
 		}
 		if asString(rule["outboundTag"]) == directTag {
@@ -490,7 +490,7 @@ func hasTunDNSRule(rules []interface{}, tunTag string) bool {
 		if !ruleMatchesInbound(rule, tunTag) {
 			continue
 		}
-		if asString(rule["port"]) != "53" {
+		if portAsString(rule["port"]) != "53" {
 			continue
 		}
 		if asString(rule["outboundTag"]) == tunDNSOutboundTag {

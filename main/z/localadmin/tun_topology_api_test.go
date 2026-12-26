@@ -223,4 +223,25 @@ func TestTunTopologyPreservesOwnerWhenTunDisabledAndClassifiesLiveGeosite(t *tes
 	if tier, _ := classifyDomainDNSTier("www.baidu.com", mergedDoc, "direct", "live_router"); tier != "cn_dns" {
 		t.Fatalf("expected www.baidu.com live direct -> cn_dns, got %q", tier)
 	}
+
+	// Verify CatchAllOutbound falls back to first outbound when no unconditional rule exists.
+	noCatchAllDoc := map[string]any{
+		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
+			map[string]any{"tag": "proxy", "protocol": "trojan"},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []any{"tun-in"}, "domain": []any{"geosite:gfw"}, "outboundTag": "proxy"},
+			},
+		},
+	}
+	fbTopo := summarizeTunTopology(tunTopologyCtx{
+		doc:       noCatchAllDoc,
+		tunTag:    "tun-in",
+		outbounds: docOutboundProtocols(noCatchAllDoc),
+	}, true, "Ethernet")
+	if fbTopo.CatchAllOutbound != "direct" || fbTopo.RoutingMode != "blacklist" {
+		t.Fatalf("expected fallback CatchAllOutbound=direct blacklist, got %+v", fbTopo)
+	}
 }

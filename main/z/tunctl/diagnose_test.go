@@ -92,6 +92,34 @@ func TestFindPort53Conflict(t *testing.T) {
 	if !strings.Contains(got, "4004") || !strings.Contains(got, "svchost.exe") {
 		t.Fatalf("expected conflict citing pid 4004 svchost.exe, got %q", got)
 	}
+
+	// Wildcard UDP 0.0.0.0:53 (e.g. Windows ICS) coexists safely when own PID holds exact UDP 127.0.0.1:53.
+	coexistEntries := []port53Entry{
+		{Proto: "TCP", Addr: "127.0.0.1:53", PID: 1001, Proc: "rocket.exe"},
+		{Proto: "UDP", Addr: "0.0.0.0:53", PID: 3528, Proc: "svchost.exe"},
+		{Proto: "UDP", Addr: "127.0.0.1:53", PID: 1001, Proc: "rocket.exe"},
+	}
+	if got := findPort53Conflict(coexistEntries, 1001); got != "" {
+		t.Fatalf("expected wildcard coexistence with exact loopback to pass, got %q", got)
+	}
+
+	// Wildcard UDP 0.0.0.0:53 without own exact UDP 127.0.0.1:53 must still report conflict.
+	missingLoopbackEntries := []port53Entry{
+		{Proto: "TCP", Addr: "127.0.0.1:53", PID: 1001, Proc: "rocket.exe"},
+		{Proto: "UDP", Addr: "0.0.0.0:53", PID: 3528, Proc: "svchost.exe"},
+	}
+	if got := findPort53Conflict(missingLoopbackEntries, 1001); !strings.Contains(got, "3528") {
+		t.Fatalf("expected conflict when own PID lacks exact UDP 127.0.0.1:53, got %q", got)
+	}
+
+	// External exact loopback UDP 127.0.0.1:53 must always report conflict.
+	exactConflictEntries := []port53Entry{
+		{Proto: "UDP", Addr: "127.0.0.1:53", PID: 1001, Proc: "rocket.exe"},
+		{Proto: "UDP", Addr: "127.0.0.1:53", PID: 4004, Proc: "svchost.exe"},
+	}
+	if got := findPort53Conflict(exactConflictEntries, 1001); !strings.Contains(got, "4004") {
+		t.Fatalf("expected exact loopback conflict citing pid 4004, got %q", got)
+	}
 }
 
 func TestDarwinRouteCoversFakeDNS(t *testing.T) {

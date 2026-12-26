@@ -138,11 +138,11 @@ func marshalDoc(doc map[string]interface{}) (string, error) {
 	return string(out), nil
 }
 
-// injectClientTunIPs 服务端默认不下发 ips；若本地未指定且服务端仍带历史冲突段（如 172.19.0.1），则自动迁移到默认段。
+// injectClientTunIPs 服务端默认不下发 ips；若本地或服务端仍带历史冲突段（如 172.19.0.1），则自动迁移到默认 CGNAT 段。
 func injectClientTunIPs(tun map[string]interface{}, profile rvstore.TunProfile) {
 	if profile.Services != nil {
 		if local, ok := profile.Services["ips"].([]interface{}); ok && len(local) > 0 {
-			if ip, pr, ok := parseTunIPsEntry(local[0]); ok {
+			if ip, pr, ok := parseTunIPsEntry(local[0]); ok && !isLegacyIPv4(ip) {
 				tun["ips"] = []map[string]interface{}{{"ip": ip, "prefix": pr}}
 				return
 			}
@@ -158,13 +158,8 @@ func injectClientTunIPs(tun map[string]interface{}, profile rvstore.TunProfile) 
 	tun["ips"] = []map[string]interface{}{{"ip": octets, "prefix": singtun.DefaultTunPrefix}}
 }
 
-func isLegacyServerTunIPs(tun map[string]interface{}) bool {
-	ips, ok := tun["ips"].([]interface{})
-	if !ok || len(ips) != 1 {
-		return false
-	}
-	ip, _, ok := parseTunIPsEntry(ips[0])
-	if !ok {
+func isLegacyIPv4(ip []int) bool {
+	if len(ip) != 4 {
 		return false
 	}
 	got := fmt.Sprintf("%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3])
@@ -174,6 +169,27 @@ func isLegacyServerTunIPs(tun map[string]interface{}) bool {
 		}
 	}
 	return false
+}
+
+func isLegacyServerTunIPs(tun map[string]interface{}) bool {
+	ips, ok := tun["ips"].([]interface{})
+	if !ok || len(ips) != 1 {
+		return false
+	}
+	ip, _, ok := parseTunIPsEntry(ips[0])
+	if !ok {
+		return false
+	}
+	return isLegacyIPv4(ip)
+}
+
+// StripLegacyTunIPs 若本地 TunProfile.Services 仅包含历史默认 TUN IP（如 172.19.0.1），则移除 ips 让 UI 与运行态统一回落默认 CGNAT 段。
+func StripLegacyTunIPs(services map[string]interface{}) bool {
+	if !isLegacyServerTunIPs(services) {
+		return false
+	}
+	delete(services, "ips")
+	return true
 }
 
 func hasTunIPs(tun map[string]interface{}) bool {

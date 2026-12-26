@@ -1,6 +1,7 @@
 package localadmin
 
 import (
+	"github.com/v2fly/v2ray-core/v5/main/z/configmerge"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 )
 
@@ -36,7 +37,14 @@ func (s *Store) Save(cfg AgentConfig) error {
 }
 
 func (s *Store) LoadTunProfile() (TunProfile, error) {
-	return s.inner.LoadTunProfile()
+	p, err := s.inner.LoadTunProfile()
+	if err != nil {
+		return p, err
+	}
+	if p.Services != nil && configmerge.StripLegacyTunIPs(p.Services) && len(p.Services) == 0 {
+		p.Services = nil
+	}
+	return p, nil
 }
 
 func (s *Store) SaveTunProfile(profile TunProfile) error {

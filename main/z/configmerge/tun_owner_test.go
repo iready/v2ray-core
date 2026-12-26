@@ -416,3 +416,39 @@ func TestApplyTunOwnerPolicyWhitelistDoesNotAppendDirectCatchAllAndSupportsComma
 		t.Fatalf("expected FakeDNS proxy rule targeting whitelist proxy outbound: %s", out)
 	}
 }
+
+func TestApplyTunOwnerPolicyNumericPortNotTreatedAsCatchAll(t *testing.T) {
+	raw := `{
+		"services": {"tun": {"tag": "tun-in"}},
+		"outbounds": [
+			{"protocol": "freedom", "tag": "direct"},
+			{"protocol": "trojan", "tag": "proxy"}
+		],
+		"routing": {
+			"rules": [
+				{"type": "field", "domains": [], "outboundTag": "dns-out", "port": 53},
+				{"type": "field", "inboundTag": "tun-in", "domains": ["geosite:gfw"], "outboundTag": "proxy"}
+			]
+		}
+	}`
+	out, err := ApplyTunOwnerPolicy(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	rules := doc["routing"].(map[string]interface{})["rules"].([]interface{})
+	if len(rules) < 2 {
+		t.Fatalf("unexpected rules len=%d: %s", len(rules), out)
+	}
+	last := rules[len(rules)-1].(map[string]interface{})
+	if asString(last["outboundTag"]) != "direct" || !ruleMatchesInbound(last, "tun-in") || portAsString(last["port"]) != "" {
+		t.Fatalf("expected trailing catch-all direct rule for tun-in, got last=%+v", last)
+	}
+	prev := rules[len(rules)-2].(map[string]interface{})
+	if asString(prev["outboundTag"]) != "proxy" || !ruleHasIP(prev, tunFakeDNSPool) {
+		t.Fatalf("expected FakeDNS proxy rule immediately before trailing catch-all direct, got prev=%+v", prev)
+	}
+}

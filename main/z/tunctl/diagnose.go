@@ -366,25 +366,53 @@ func formatPort53Entries(entries []port53Entry) []string {
 	return out
 }
 
-func isPort53BindAddr(addr string) bool {
+func classifyPort53Addr(addr string) (wildcard bool, loopback bool, isIPv6 bool, ok bool) {
 	addr = strings.TrimSpace(addr)
 	if !strings.HasSuffix(addr, ":53") {
-		return false
+		return false, false, false, false
 	}
 	host := strings.TrimSuffix(addr, ":53")
 	host = strings.TrimPrefix(host, "[")
 	host = strings.TrimSuffix(host, "]")
 	switch host {
-	case "127.0.0.1", "0.0.0.0", "*", "::", "::1":
-		return true
+	case "127.0.0.1":
+		return false, true, false, true
+	case "::1":
+		return false, true, true, true
+	case "0.0.0.0", "*":
+		return true, false, false, true
+	case "::":
+		return true, false, true, true
 	default:
-		return false
+		return false, false, false, false
 	}
 }
 
+func isPort53BindAddr(addr string) bool {
+	_, _, _, ok := classifyPort53Addr(addr)
+	return ok
+}
+
 func findPort53Conflict(entries []port53Entry, selfPID int) string {
+	type protoFamily struct {
+		proto  string
+		isIPv6 bool
+	}
+	ownLoopback := make(map[protoFamily]bool)
 	for _, e := range entries {
-		if !isPort53BindAddr(e.Addr) {
+		_, loopback, isIPv6, ok := classifyPort53Addr(e.Addr)
+		if !ok || !loopback {
+			continue
+		}
+		procLower := strings.ToLower(strings.TrimSpace(e.Proc))
+		if (selfPID > 0 && e.PID == selfPID) || strings.Contains(procLower, "v2ray-helper") {
+			ownLoopback[protoFamily{proto: strings.ToUpper(e.Proto), isIPv6: isIPv6}] = true
+		}
+	}
+
+	for _, e := range entries {
+		wildcard, _, isIPv6, ok := classifyPort53Addr(e.Addr)
+		if !ok {
 			continue
 		}
 		if selfPID > 0 && e.PID == selfPID {
@@ -392,6 +420,11 @@ func findPort53Conflict(entries []port53Entry, selfPID int) string {
 		}
 		procLower := strings.ToLower(strings.TrimSpace(e.Proc))
 		if strings.Contains(procLower, "v2ray-helper") {
+			continue
+		}
+		// 精确回环地址 (127.0.0.1:53 / [::1]:53) 匹配优先级高于通配 (0.0.0.0:53 / [::]:53)；
+		// 本进程已成功持有同协议同地址族的精确回环监听时，外部通配监听（如 Windows ICS）不会抢走本机 DNS。
+		if wildcard && ownLoopback[protoFamily{proto: strings.ToUpper(e.Proto), isIPv6: isIPv6}] {
 			continue
 		}
 		proc := strings.TrimSpace(e.Proc)

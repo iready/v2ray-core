@@ -225,6 +225,9 @@ func summarizeTunTopology(tctx tunTopologyCtx, tunEnabled bool, bindIface string
 
 	rules := docRules(tctx.doc)
 	catchAll := findTunCatchAllOutbound(rules, tctx.tunTag)
+	if catchAll == "" {
+		catchAll = docFirstOutboundTag(tctx.doc)
+	}
 	topo.CatchAllOutbound = catchAll
 	if catchAll != "" && isProxyTag(catchAll, tctx.outbounds) {
 		topo.RoutingMode = "whitelist"
@@ -814,6 +817,20 @@ func docOutboundProtocols(doc map[string]any) map[string]string {
 		}
 	}
 	return res
+}
+
+func docFirstOutboundTag(doc map[string]any) string {
+	rawObs, _ := doc["outbounds"].([]any)
+	for _, item := range rawObs {
+		ob, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag := strings.TrimSpace(anyString(ob["tag"])); tag != "" {
+			return tag
+		}
+	}
+	return ""
 }
 
 func docRules(doc map[string]any) []map[string]any {
