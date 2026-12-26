@@ -210,13 +210,32 @@ func classifyLogMessage(msg string) string {
 
 func isErrorMessage(msg string) bool {
 	if strings.Contains(msg, "panic ") ||
+		strings.Contains(msg, "panic:") ||
 		strings.Contains(msg, "失败") ||
 		strings.Contains(msg, "超时") ||
-		strings.Contains(msg, "fault") ||
 		strings.Contains(msg, "握手 ") ||
 		strings.Contains(msg, "出站 ") {
 		return true
 	}
-	cleaned := strings.ReplaceAll(strings.ToLower(msg), "err=<nil>", "")
-	return strings.Contains(cleaned, "err=") || strings.Contains(cleaned, "error")
+	cleaned := strings.ToLower(msg)
+	cleaned = strings.ReplaceAll(cleaned, "err=<nil>", "")
+	cleaned = strings.ReplaceAll(cleaned, "err=empty response", "")
+	if strings.Contains(cleaned, "segfault") ||
+		strings.Contains(cleaned, "unexpected fault") ||
+		strings.Contains(cleaned, "fault:") {
+		return true
+	}
+	if strings.Contains(cleaned, "err=") {
+		return true
+	}
+	if strings.HasPrefix(msg, "tun tcp ") ||
+		strings.HasPrefix(msg, "tun udp ") ||
+		strings.HasPrefix(msg, "dns ") {
+		return false
+	}
+	return strings.Contains(cleaned, "[error]") ||
+		strings.Contains(cleaned, "error:") ||
+		strings.Contains(cleaned, "error ") ||
+		strings.HasPrefix(cleaned, "error") ||
+		strings.HasSuffix(cleaned, " error")
 }

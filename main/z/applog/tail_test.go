@@ -53,6 +53,42 @@ func TestParseAndClassifyLogLines(t *testing.T) {
 			wantCat: "error",
 		},
 		{
+			raw:     "pid=782 2026/12/25 19:25:28.245261 dns 1-courier.push.apple.com. TypeAAAA 用时 0s ips=0 err=empty response",
+			wantTm:  "19:25:28",
+			wantMsg: "dns 1-courier.push.apple.com. TypeAAAA 用时 0s ips=0 err=empty response",
+			wantCat: "dns",
+		},
+		{
+			raw:     "pid=782 2026/12/25 19:25:28.245261 dns slow.example.com. TypeAAAA 用时 420ms ips=0 err=empty response",
+			wantTm:  "19:25:28",
+			wantMsg: "dns slow.example.com. TypeAAAA 用时 420ms ips=0 err=empty response",
+			wantCat: "dns",
+		},
+		{
+			raw:     "pid=782 2026/12/25 19:25:28.245261 dns broken.example.com. TypeA 用时 12ms ips=0 err=i/o timeout",
+			wantTm:  "19:25:28",
+			wantMsg: "dns broken.example.com. TypeA 用时 12ms ips=0 err=i/o timeout",
+			wantCat: "error",
+		},
+		{
+			raw:     "pid=782 2026/12/25 19:34:35.012821 tun tcp tcp:clouderrorreporting.googleapis.com:443 via=sr_jiang up=2170 down=16728 用时 1.5s",
+			wantTm:  "19:34:35",
+			wantMsg: "tun tcp tcp:clouderrorreporting.googleapis.com:443 via=sr_jiang up=2170 down=16728 用时 1.5s",
+			wantCat: "tun",
+		},
+		{
+			raw:     "pid=782 2026/12/25 19:25:27.837422 phase=instance_start owner=true key=\"default\" version=1 elapsed=12ms err=<nil>",
+			wantTm:  "19:25:27",
+			wantMsg: "phase=instance_start owner=true key=\"default\" version=1 elapsed=12ms err=<nil>",
+			wantCat: "system",
+		},
+		{
+			raw:     "pid=782 2026/12/25 19:25:27.837422 unexpected fault address 0x0",
+			wantTm:  "19:25:27",
+			wantMsg: "unexpected fault address 0x0",
+			wantCat: "error",
+		},
+		{
 			raw:     "plain line without prefix",
 			wantTm:  "",
 			wantMsg: "plain line without prefix",

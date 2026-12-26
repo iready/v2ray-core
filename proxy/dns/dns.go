@@ -403,7 +403,11 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 		ips, err = h.ipv6Lookup.LookupIPv6(domain)
 	}
 	if d := time.Since(lookupAt); d >= 300*time.Millisecond || (err != nil && !errors.Is(err, dns.ErrEmptyResponse)) {
-		applog.LimitedPrintf("dns:"+qType.String()+":"+domain, "dns %s %s 用时 %s ips=%d err=%v", domain, qType, d.Round(time.Millisecond), len(ips), err)
+		logErr := err
+		if errors.Is(logErr, dns.ErrEmptyResponse) {
+			logErr = nil
+		}
+		applog.LimitedPrintf("dns:"+qType.String()+":"+domain, "dns %s %s 用时 %s ips=%d err=%v", domain, qType, d.Round(time.Millisecond), len(ips), logErr)
 	}
 
 	rcode := dns.RCodeFromError(err)
