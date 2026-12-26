@@ -6,9 +6,27 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+var tunFDCursor atomic.Uint32
+
+// relocateToHighFD moves an external TUN fd into a rotating high-FD range (4096..8191)
+// so a closed TUN fd is never recycled as an eventfd/socket by the next engine instance.
+func relocateToHighFD(fd int) int {
+	const baseFD = 4096
+	const ringSize = 4096
+	minFD := baseFD + int((tunFDCursor.Add(1)-1)%ringSize)
+	dupFD, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, uintptr(minFD))
+	if errno != 0 || int(dupFD) < 0 {
+		syscall.CloseOnExec(fd)
+		return fd
+	}
+	_ = syscall.Close(fd)
+	return int(dupFD)
+}
 
 func requestTunFD(abstractName string) (int, error) {
 	name := strings.TrimPrefix(strings.TrimSpace(abstractName), "@")
@@ -55,6 +73,5 @@ func requestTunFD(abstractName string) (int, error) {
 		_ = syscall.Close(extra)
 	}
 	fd := fds[0]
-	syscall.CloseOnExec(fd)
-	return fd, nil
+	return relocateToHighFD(fd), nil
 }

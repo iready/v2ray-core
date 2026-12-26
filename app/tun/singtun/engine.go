@@ -29,12 +29,16 @@ func LiveUDP() int { return int(liveUDP.Load()) }
 type Engine struct {
 	tunIf    stun.Tun
 	tunStack stun.Stack
+	cancel   context.CancelFunc
+	handler  *Handler
 }
 
 func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, handler *Handler) (*Engine, error) {
+	engineCtx, engineCancel := context.WithCancel(ctx)
 	if opts.FileDescriptor <= 0 && HasFileDescriptorProvider() {
 		fd, err := acquireProvidedFileDescriptor()
 		if err != nil {
+			engineCancel()
 			return nil, err
 		}
 		opts.FileDescriptor = fd
@@ -44,10 +48,12 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 		stackName = "gvisor"
 	}
 	if err := attachInterfaceMonitors(&opts); err != nil {
+		engineCancel()
 		return nil, err
 	}
 	if opts.InterfaceFinder == nil && needsInterfaceMonitor(opts) {
 		if err := EnsureStandaloneMonitor(); err != nil {
+			engineCancel()
 			detachInterfaceMonitors()
 			return nil, err
 		}
@@ -63,6 +69,7 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 		log.Printf("phase=tun_adapter retry=%d err=%v", attempt, err)
 		select {
 		case <-ctx.Done():
+			engineCancel()
 			detachInterfaceMonitors()
 			return nil, ctx.Err()
 		case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
@@ -71,12 +78,13 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 	}
 	log.Printf("phase=tun_adapter elapsed=%s err=%v", time.Since(at), err)
 	if err != nil {
+		engineCancel()
 		detachInterfaceMonitors()
 		return nil, err
 	}
 
-	tunStack, err := stun.NewStack(stackName, stun.StackOptions{
-		Context:                ctx,
+	stackOpts := stun.StackOptions{
+		Context:                engineCtx,
 		Tun:                    tunIf,
 		TunOptions:             opts,
 		UDPTimeout:             udpTimeout,
@@ -85,20 +93,29 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 		Logger:                 nopLogger{},
 		InterfaceFinder:        opts.InterfaceFinder,
 		ForwarderBindInterface: opts.InterfaceFinder != nil,
-	})
+	}
+	var tunStack stun.Stack
+	if opts.FileDescriptor > 0 && stackName == "gvisor" {
+		tunStack, err = newExternalGVisorStack(stackOpts)
+	} else {
+		tunStack, err = stun.NewStack(stackName, stackOpts)
+	}
 	if err != nil {
+		engineCancel()
 		_ = tunIf.Close()
 		detachInterfaceMonitors()
 		return nil, err
 	}
 
 	if err := tunStack.Start(); err != nil {
+		engineCancel()
 		_ = tunStack.Close()
 		_ = tunIf.Close()
 		detachInterfaceMonitors()
 		return nil, err
 	}
 	if err := tunIf.Start(); err != nil {
+		engineCancel()
 		_ = tunStack.Close()
 		_ = tunIf.Close()
 		detachInterfaceMonitors()
@@ -110,7 +127,7 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 	active = append(active, opts.Inet6Address...)
 	proxydns.SetActiveTunPrefixes(active)
 
-	return &Engine{tunIf: tunIf, tunStack: tunStack}, nil
+	return &Engine{tunIf: tunIf, tunStack: tunStack, cancel: engineCancel, handler: handler}, nil
 }
 
 func (e *Engine) Close() error {
@@ -119,11 +136,20 @@ func (e *Engine) Close() error {
 	}
 	proxydns.SetActiveTunPrefixes(nil)
 	defer detachInterfaceMonitors()
+	if e.handler != nil {
+		e.handler.BeginClose()
+	}
+	if e.cancel != nil {
+		e.cancel()
+	}
 	var first error
 	if e.tunStack != nil {
 		if err := e.tunStack.Close(); err != nil && first == nil {
 			first = err
 		}
+	}
+	if e.handler != nil {
+		e.handler.WaitConnections(1500 * time.Millisecond)
 	}
 	if e.tunIf != nil {
 		if err := e.tunIf.Close(); err != nil && first == nil {

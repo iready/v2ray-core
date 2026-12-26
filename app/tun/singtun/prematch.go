@@ -2,15 +2,18 @@ package singtun
 
 import (
 	"context"
+	"strings"
 	"sync"
 
+	core "github.com/v2fly/v2ray-core/v5"
+	"github.com/v2fly/v2ray-core/v5/common"
 	v2net "github.com/v2fly/v2ray-core/v5/common/net"
 	"github.com/v2fly/v2ray-core/v5/common/session"
+	v2dns "github.com/v2fly/v2ray-core/v5/features/dns"
 	routing_session "github.com/v2fly/v2ray-core/v5/features/routing/session"
 
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/v2fly/v2ray-core/v5/common"
 )
 
 var (
@@ -70,6 +73,15 @@ func (h *Handler) buildRoutingContext(network string, source, destination M.Sock
 		v2Network = v2net.Network_TCP
 	}
 	target := socksaddrToDestination(destination, v2Network)
+	if IsFakeDNSAddr(destination.Addr) && h.ctx != nil {
+		if v := core.FromContext(h.ctx); v != nil {
+			if fk, ok := v.GetFeature(v2dns.FakeDNSEngineType()).(v2dns.FakeDNSEngine); ok && fk != nil {
+				if domain := strings.TrimSpace(fk.GetDomainFromFakeDNS(target.Address)); domain != "" {
+					target.Address = v2net.DomainAddress(domain)
+				}
+			}
+		}
+	}
 	ctx := session.ContextWithInbound(h.ctx, &session.Inbound{
 		Tag:    h.tag,
 		Source: socksaddrToDestination(source, v2Network),

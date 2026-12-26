@@ -62,7 +62,7 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) 
 		if si.metadataSniffer {
 			continue
 		}
-		if si.network != network {
+		if si.network != net.Network_Unknown && si.network != network {
 			continue
 		}
 		result, err := sniffer(c, payload)

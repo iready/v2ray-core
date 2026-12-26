@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	core "github.com/v2fly/v2ray-core/v5"
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
+	v2dns "github.com/v2fly/v2ray-core/v5/features/dns"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 )
 
@@ -683,26 +685,34 @@ func TestPrepareMobileServerJSONBlockQuicRules(t *testing.T) {
 			idxPrivate, idxCNDomain, idxCNIP, idxBlockQuic, idxCatchAll)
 	}
 
-	// Blacklist with BlockQuic: true -> udp:443 -> blackhole scoped to proxy domain matchers.
+	// Blacklist with BlockQuic: true -> both domain-scoped and FakeDNS-IP-scoped udp:443 -> blackhole rules exist (and no unconstrained rule).
 	mergedBL, _, _, err := PrepareMobileServerJSONWithOptions(testMobileConfig, true, RouteModeBlacklist, "", MobileOptions{BlockQuic: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	blDoc := parseDoc(t, mergedBL)
 	blRules := blDoc["routing"].(map[string]any)["rules"].([]any)
-	foundScoped := false
+	foundScopedDomain := false
+	foundScopedFakeIP := false
 	for _, entry := range blRules {
 		r := entry.(map[string]any)
 		outTag := asString(r["outboundTag"])
 		if (outTag == "blackhole" || outTag == "block") && asString(r["network"]) == "udp" && portRawString(r["port"]) == "443" {
-			if !sliceContainsString(r["domain"], "geosite:gfw") {
-				t.Fatalf("blacklist udp:443 block rule must be scoped to proxy domains: %+v", r)
+			hasDomain := sliceContainsString(r["domain"], "geosite:gfw")
+			hasFakeIP := sliceContainsString(r["ip"], "198.18.0.0/15")
+			if !hasDomain && !hasFakeIP {
+				t.Fatalf("blacklist udp:443 block rule must be scoped to proxy domains or FakeDNS IPs: %+v", r)
 			}
-			foundScoped = true
+			if hasDomain {
+				foundScopedDomain = true
+			}
+			if hasFakeIP {
+				foundScopedFakeIP = true
+			}
 		}
 	}
-	if !foundScoped {
-		t.Fatalf("blacklist missing scoped udp:443 block rule: %+v", blRules)
+	if !foundScopedDomain || !foundScopedFakeIP {
+		t.Fatalf("blacklist missing scoped udp:443 block rules (domain=%v fakeIP=%v): %+v", foundScopedDomain, foundScopedFakeIP, blRules)
 	}
 
 	// BlockQuic: false -> no udp:443 -> blackhole/block rule in any mode.
@@ -767,6 +777,12 @@ func TestPrepareMobileServerJSONStrictCNDNSAntiPollution(t *testing.T) {
 			if asString(first["address"]) != asString(srv["address"]) {
 				t.Fatalf("strict CN DNS address=%q want tun-dns-cn address=%q", first["address"], srv["address"])
 			}
+			if sliceContainsString(srv["domains"], "geosite:cn") {
+				t.Fatalf("tun-dns-cn behind servers[0] must not duplicate geosite:cn: %+v", srv["domains"])
+			}
+			if !sliceContainsString(srv["domains"], "full:time.google.com") {
+				t.Fatalf("tun-dns-cn must preserve explicit bypass domains: %+v", srv["domains"])
+			}
 			break
 		}
 	}
@@ -776,6 +792,89 @@ func TestPrepareMobileServerJSONStrictCNDNSAntiPollution(t *testing.T) {
 
 	if _, err := core.LoadConfig(core.FormatJSON, []byte(merged)); err != nil {
 		t.Fatalf("core.LoadConfig rejected strict CN DNS: %v", err)
+	}
+}
+
+func TestGoogleStaticAndPKIDomainsResolveToFakeDNSAcrossModes(t *testing.T) {
+	singtun.SetFileDescriptorProvider(func() (int, error) { return 0, nil })
+	t.Cleanup(func() { singtun.SetFileDescriptorProvider(nil) })
+
+	fakePool := netip.MustParsePrefix("198.18.0.0/15")
+	targets := []string{
+		"www.gstatic.com",
+		"ssl.gstatic.com",
+		"fonts.gstatic.com",
+		"safebrowsing.googleapis.com",
+		"o.pki.goog",
+		"www.recaptcha.net",
+		"www.google.com",
+	}
+
+	const sampleCfg = `{
+		"inbounds": [
+			{"tag": "socks-in", "listen": "127.0.0.1", "port": 10808, "protocol": "socks"}
+		],
+		"outbounds": [
+			{"tag": "node-a", "protocol": "trojan", "settings": {"servers": [{"address": "a.example.com", "port": 443, "password": "pw"}]}},
+			{"tag": "node-b", "protocol": "trojan", "settings": {"servers": [{"address": "b.example.com", "port": 443, "password": "pw"}]}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}}
+		],
+		"routing": {
+			"domainStrategy": "IPIfNonMatch",
+			"rules": [
+				{"type": "field", "domain": ["geosite:gfw"], "outboundTag": "node-a"}
+			]
+		}
+	}`
+
+	for _, mode := range []string{RouteModeBlacklist, RouteModeWhitelist, RouteModeGlobal} {
+		merged, _, _, err := PrepareMobileServerJSONWithOptions(sampleCfg, true, mode, "node-b", MobileOptions{BlockQuic: true})
+		if err != nil {
+			t.Fatalf("mode=%s prepare failed: %v", mode, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(merged), &doc); err != nil {
+			t.Fatalf("mode=%s unmarshal failed: %v", mode, err)
+		}
+		// Strip services.tun so inst.Start() can initialize DNS/FakeDNS without opening a host utun device.
+		delete(doc, "services")
+		stripped, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("mode=%s marshal failed: %v", mode, err)
+		}
+		v2Cfg, err := core.LoadConfig(core.FormatJSON, stripped)
+		if err != nil {
+			t.Fatalf("mode=%s LoadConfig failed: %v", mode, err)
+		}
+		inst, err := core.New(v2Cfg)
+		if err != nil {
+			t.Fatalf("mode=%s core.New failed: %v", mode, err)
+		}
+		if err := inst.Start(); err != nil {
+			_ = inst.Close()
+			t.Fatalf("mode=%s inst.Start failed: %v", mode, err)
+		}
+
+		clientRaw := inst.GetFeature(v2dns.ClientType())
+		fakeClient, ok := clientRaw.(v2dns.ClientWithFakeDNS)
+		if !ok || fakeClient == nil {
+			_ = inst.Close()
+			t.Fatalf("mode=%s dns client does not implement ClientWithFakeDNS", mode)
+		}
+		ip4Lookup := fakeClient.AsFakeDNSClient().(v2dns.IPv4Lookup)
+		for _, host := range targets {
+			ips, err := ip4Lookup.LookupIPv4(host)
+			if err != nil || len(ips) == 0 {
+				_ = inst.Close()
+				t.Fatalf("mode=%s LookupIPv4(%s) failed: ips=%v err=%v", mode, host, ips, err)
+			}
+			addr, ok := netip.AddrFromSlice(ips[0])
+			if !ok || !fakePool.Contains(addr.Unmap()) {
+				_ = inst.Close()
+				t.Fatalf("mode=%s %s resolved to %v, want FakeDNS IP in %s", mode, host, ips, fakePool)
+			}
+		}
+		_ = inst.Close()
 	}
 }
 

@@ -105,6 +105,35 @@ func (h *Handler) isOwnLink(ctx context.Context) bool {
 	return h.ownLinkVerifier != nil && h.ownLinkVerifier.IsOwnLink(ctx)
 }
 
+var fakeDNSPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("fc00::/18"),
+}
+
+func isFakeDNSIPs(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return false
+		}
+		addr = addr.Unmap()
+		matched := false
+		for _, p := range fakeDNSPrefixes {
+			if p.Contains(addr) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 var defaultVirtualReversePrefixes = []netip.Prefix{
 	// RFC 6598 CGNAT（覆盖 100.127.0.1 及所有自定义 CGNAT TUN 网段）
 	netip.MustParsePrefix("100.64.0.0/10"),
@@ -235,6 +264,22 @@ func parseTunVirtualPTRQuery(b []byte) (id uint16, q dnsmessage.Question, ok boo
 	return header.ID, question, true
 }
 
+func parseDNSQuestion(b []byte) (id uint16, q dnsmessage.Question, ok bool) {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(b)
+	if err != nil {
+		newError("parser start").Base(err).WriteToLog()
+		return 0, dnsmessage.Question{}, false
+	}
+	id = header.ID
+	question, err := parser.Question()
+	if err != nil {
+		newError("question").Base(err).WriteToLog()
+		return id, dnsmessage.Question{}, false
+	}
+	return id, question, true
+}
+
 func parseIPQuery(b []byte) (r bool, domain string, id uint16, qType dnsmessage.Type) {
 	var parser dnsmessage.Parser
 	header, err := parser.Start(b)
@@ -344,15 +389,22 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					h.handleNXDomain(ptrID, ptrQ, writer)
 					continue
 				}
-				isIPQuery, domain, id, qType := parseIPQuery(b.Bytes())
-				if isIPQuery || h.nonIPQuery != "drop" {
-					if domain, err := strmatcher.ToDNSName(domain); err == nil {
-						go h.handleIPQuery(id, qType, domain, writer)
+				id, q, ok := parseDNSQuestion(b.Bytes())
+				b.Release()
+				if !ok {
+					h.handleDNSError(id, dnsmessage.RCodeFormatError, writer)
+					continue
+				}
+				if q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeAAAA {
+					if domain, err := strmatcher.ToDNSName(q.Name.String()); err == nil {
+						go h.handleIPQuery(id, q.Type, domain, writer)
 					} else {
-						h.handleDNSError(id, dnsmessage.RCodeFormatError, writer)
+						h.handleEmptyAnswer(id, q, dnsmessage.RCodeFormatError, writer)
 					}
+				} else if h.nonIPQuery == "drop" {
+					h.handleEmptyAnswer(id, q, dnsmessage.RCodeNotImplemented, writer)
 				} else {
-					h.handleDNSError(id, dnsmessage.RCodeNotImplemented, writer)
+					h.handleEmptyAnswer(id, q, dnsmessage.RCodeSuccess, writer)
 				}
 			} else if err := connWriter.WriteMessage(b); err != nil {
 				return err
@@ -389,11 +441,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter) {
 	var ips []net.IP
 	var err error
-
-	var ttl uint32 = 600
-	if h.config.OverrideResponseTtl {
-		ttl = h.config.ResponseTtl
-	}
 
 	lookupAt := time.Now()
 	switch qType {
@@ -434,6 +481,13 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	}))
 	common.Must(builder.StartAnswers())
 
+	ttl := uint32(600)
+	if isFakeDNSIPs(ips) {
+		ttl = 2
+	}
+	if h.config.OverrideResponseTtl {
+		ttl = h.config.ResponseTtl
+	}
 	rHeader := dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(domain), Class: dnsmessage.ClassINET, TTL: ttl}
 	for _, ip := range ips {
 		if len(ip) == net.IPv4len {
@@ -460,11 +514,15 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 }
 
 func (h *Handler) handleNXDomain(id uint16, q dnsmessage.Question, writer dns_proto.MessageWriter) {
+	h.handleEmptyAnswer(id, q, dnsmessage.RCodeNameError, writer)
+}
+
+func (h *Handler) handleEmptyAnswer(id uint16, q dnsmessage.Question, rCode dnsmessage.RCode, writer dns_proto.MessageWriter) {
 	b := buf.New()
 	rawBytes := b.Extend(buf.Size)
 	builder := dnsmessage.NewBuilder(rawBytes[:0], dnsmessage.Header{
 		ID:                 id,
-		RCode:              dnsmessage.RCodeNameError,
+		RCode:              rCode,
 		RecursionAvailable: true,
 		RecursionDesired:   true,
 		Response:           true,
@@ -483,7 +541,7 @@ func (h *Handler) handleNXDomain(id uint16, q dnsmessage.Question, writer dns_pr
 	b.Resize(0, int32(len(msgBytes)))
 
 	if err := writer.WriteMessage(b); err != nil {
-		newError("write NXDOMAIN answer").Base(err).WriteToLog()
+		newError("write empty DNS answer").Base(err).WriteToLog()
 	}
 }
 

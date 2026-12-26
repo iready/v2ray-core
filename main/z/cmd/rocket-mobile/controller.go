@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,11 +267,11 @@ type probeTarget struct {
 	method string
 }
 
-type preparedInstance struct {
+type preparedRawInstance struct {
 	key     string
 	isOwner bool
 	tunTag  string
-	config  *core.Config
+	merged  string
 }
 
 type controller struct {
@@ -280,8 +283,9 @@ type controller struct {
 	stopRoot    context.CancelFunc
 	waitConfig  bool
 
-	applyMu   sync.Mutex
-	instances []*core.Instance
+	applyMu    sync.Mutex
+	instances  []*core.Instance
+	appliedSig string
 
 	stateMu          sync.RWMutex
 	conn             rvstore.Connection
@@ -317,6 +321,11 @@ type controller struct {
 	hasInitialConfig atomic.Bool
 	configReadyCh    chan struct{}
 	reconnectCh      chan struct{}
+
+	hostCacheMu  sync.Mutex
+	hostCacheKey string
+	hostCacheAt  time.Time
+	hostCacheVal map[string][]string
 }
 
 func newController(store *rvstore.Store, ctrlPort int, ctrlToken string, logs *logRing, stopRoot context.CancelFunc, waitConfig bool) (*controller, error) {
@@ -566,6 +575,11 @@ func (c *controller) handleNetChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flushOutboundDNSCache()
+	c.hostCacheMu.Lock()
+	c.hostCacheKey = ""
+	c.hostCacheAt = time.Time{}
+	c.hostCacheVal = nil
+	c.hostCacheMu.Unlock()
 
 	c.stateMu.RLock()
 	lastCfg := c.lastConfigRes
@@ -889,8 +903,8 @@ func (c *controller) probeOutbounds(ctx context.Context) map[string]int64 {
 
 func probeNodeThroughCore(ctx context.Context, inst *core.Instance, nodeTag string) int64 {
 	targets := []probeTarget{
-		{host: "cp.cloudflare.com", path: "/generate_24", method: "GET"},
-		{host: "www.gstatic.com", path: "/generate_24", method: "GET"},
+		{host: "cp.cloudflare.com", path: "/generate_204", method: "GET"},
+		{host: "www.gstatic.com", path: "/generate_204", method: "GET"},
 	}
 	for _, t := range targets {
 		if ctx.Err() != nil {
@@ -1111,12 +1125,12 @@ func (c *controller) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if tunActive && routingChanged && lastCfg != nil && !connChanged {
-			go func() {
-				if err := c.applyConfigRes(lastCfg); err != nil {
-					c.setError(err.Error())
-					log.Printf("reload routing config failed: %v", err)
-				}
-			}()
+			if err := c.applyConfigRes(lastCfg); err != nil {
+				c.setError(err.Error())
+				log.Printf("reload routing config failed: %v", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
 		}
 		if connChanged {
 			c.triggerReconnect()
@@ -1183,7 +1197,9 @@ func (c *controller) run(ctx context.Context) {
 			continue
 		}
 		if err != nil {
-			c.setError(err.Error())
+			if !c.isTunActive() {
+				c.setError(err.Error())
+			}
 			log.Printf("wire disconnected: %v", err)
 		}
 		select {
@@ -1246,6 +1262,8 @@ func (c *controller) connectAndServeOnce(ctx context.Context, conn rvstore.Conne
 			if err := c.applyConfigRes(res); err != nil {
 				c.setError(err.Error())
 				log.Printf("apply pushed config failed: %v", err)
+			} else {
+				c.clearError()
 			}
 		},
 		nil,
@@ -1318,10 +1336,76 @@ func selectTunOwnerKey(items []*pb.ConfigItem) string {
 	return firstKey
 }
 
+func buildApplySignature(res *pb.GetConfigRes, routeMode, effectiveSelected string, blockQuic, lanShare bool) string {
+	if res == nil {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "v=%d|mode=%s|sel=%s|quic=%t|lan=%t|", res.GetVersion(), routeMode, effectiveSelected, blockQuic, lanShare)
+	for _, item := range res.GetConfig() {
+		if item == nil || strings.TrimSpace(item.GetConfig()) == "" {
+			continue
+		}
+		_, _ = fmt.Fprintf(h, "%s:%s|", item.GetKey(), item.GetConfig())
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (c *controller) resolveOutboundHostsCached(items []*pb.ConfigItem) map[string][]string {
+	var domains []string
+	seen := make(map[string]struct{})
+	for _, item := range items {
+		if item == nil || strings.TrimSpace(item.Config) == "" {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal([]byte(item.Config), &doc) != nil || doc == nil {
+			continue
+		}
+		for _, node := range stripSockoptAndExtractNodes(doc) {
+			addr := strings.TrimSpace(node.Address)
+			if addr == "" || net.ParseIP(addr) != nil {
+				continue
+			}
+			if _, ok := seen[addr]; !ok {
+				seen[addr] = struct{}{}
+				domains = append(domains, addr)
+			}
+		}
+	}
+	if len(domains) == 0 {
+		return nil
+	}
+	sort.Strings(domains)
+	cacheKey := strings.Join(domains, "|")
+
+	c.hostCacheMu.Lock()
+	if c.hostCacheKey == cacheKey && time.Since(c.hostCacheAt) < 5*time.Minute {
+		cached := c.hostCacheVal
+		c.hostCacheMu.Unlock()
+		return cached
+	}
+	c.hostCacheMu.Unlock()
+
+	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 4*time.Second)
+	resolved := resolveOutboundHosts(resolveCtx, items)
+	cancelResolve()
+
+	c.hostCacheMu.Lock()
+	c.hostCacheKey = cacheKey
+	c.hostCacheAt = time.Now()
+	c.hostCacheVal = resolved
+	c.hostCacheMu.Unlock()
+	return resolved
+}
+
 func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 	if res == nil || len(res.Config) == 0 {
 		return fmt.Errorf("empty server config list")
 	}
+
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
 
 	c.stateMu.RLock()
 	routeMode := c.prefs.RouteMode
@@ -1336,16 +1420,20 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 		effectiveSelected = strings.TrimSpace(failoverOutbound)
 	}
 
+	sig := buildApplySignature(res, routeMode, effectiveSelected, blockQuic, lanShare)
+	if sig != "" && sig == c.appliedSig && len(c.instances) > 0 {
+		c.clearError()
+		return nil
+	}
+
 	ownerKey := selectTunOwnerKey(res.Config)
 	if ownerKey == "" {
 		return fmt.Errorf("no non-empty server config items")
 	}
 
-	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 4*time.Second)
-	preResolvedHosts := resolveOutboundHosts(resolveCtx, res.Config)
-	cancelResolve()
+	preResolvedHosts := c.resolveOutboundHostsCached(res.Config)
 
-	prepared := make([]preparedInstance, 0, len(res.Config))
+	prepared := make([]preparedRawInstance, 0, len(res.Config))
 	var allNodes []OutboundNode
 	var allMappings []MappingItem
 	var firstErr error
@@ -1367,12 +1455,6 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 			log.Printf("prepare %s failed: %v", item.Key, err)
 			continue
 		}
-		v2Cfg, err := core.LoadConfig(core.FormatJSON, []byte(merged))
-		if err != nil {
-			firstErr = fmt.Errorf("load %s: %w", item.Key, err)
-			log.Printf("load %s failed: %v", item.Key, err)
-			continue
-		}
 		for i := range nodes {
 			nodes[i].ServerKey = item.Key
 		}
@@ -1385,11 +1467,11 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 				tunTag = tunTagFromDoc(mergedDoc)
 			}
 		}
-		prepared = append(prepared, preparedInstance{
+		prepared = append(prepared, preparedRawInstance{
 			key:     item.Key,
 			isOwner: isOwner,
 			tunTag:  tunTag,
-			config:  v2Cfg,
+			merged:  merged,
 		})
 	}
 
@@ -1400,50 +1482,85 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 		return fmt.Errorf("no valid server configs")
 	}
 
-	c.applyMu.Lock()
-	c.stateMu.Lock()
-	c.ownerInst = nil
-	c.stateMu.Unlock()
-
-	// Close old instances first so the old TUN engine releases its dup'd fd before
-	// the new TUN owner calls requestTunFD for a fresh dup.
-	for _, old := range c.instances {
-		if old != nil {
-			_ = old.Close()
-		}
+	// Phase 1 (Zero-downtime build): Decode and instantiate new core.Instance objects
+	// while old instances + tun0 continue serving traffic, since TUN fd is only acquired in Start().
+	type builtInstance struct {
+		key     string
+		isOwner bool
+		tunTag  string
+		inst    *core.Instance
 	}
-	c.instances = nil
-
-	started := make([]*core.Instance, 0, len(prepared))
-	healthy := 0
-	tunActive := false
-	var ownerInst *core.Instance
-	tunTag := "tun-in"
+	built := make([]builtInstance, 0, len(prepared))
 	for _, p := range prepared {
-		inst, err := core.New(p.config)
+		v2Cfg, err := core.LoadConfig(core.FormatJSON, []byte(p.merged))
+		if err != nil {
+			firstErr = fmt.Errorf("load %s: %w", p.key, err)
+			log.Printf("load %s failed: %v", p.key, err)
+			continue
+		}
+		inst, err := core.New(v2Cfg)
 		if err != nil {
 			firstErr = fmt.Errorf("create %s: %w", p.key, err)
 			log.Printf("create instance %s failed: %v", p.key, err)
 			continue
 		}
-		if err := inst.Start(); err != nil {
-			_ = inst.Close()
-			firstErr = fmt.Errorf("start %s: %w", p.key, err)
-			log.Printf("start instance %s failed: %v", p.key, err)
+		built = append(built, builtInstance{
+			key:     p.key,
+			isOwner: p.isOwner,
+			tunTag:  p.tunTag,
+			inst:    inst,
+		})
+	}
+	if len(built) == 0 {
+		if firstErr != nil {
+			return firstErr
+		}
+		return fmt.Errorf("no valid server configs")
+	}
+
+	c.stateMu.Lock()
+	c.ownerInst = nil
+	c.stateMu.Unlock()
+
+	// Phase 2 (Sub-15ms handoff): Close old instances so old TUN releases its dup'd fd,
+	// then immediately start the pre-built instances.
+	if len(c.instances) > 0 {
+		for _, old := range c.instances {
+			if old != nil {
+				_ = old.Close()
+			}
+		}
+		c.instances = nil
+		c.appliedSig = ""
+	}
+
+	started := make([]*core.Instance, 0, len(built))
+	healthy := 0
+	tunActive := false
+	var ownerInst *core.Instance
+	tunTag := "tun-in"
+	for _, b := range built {
+		if err := b.inst.Start(); err != nil {
+			_ = b.inst.Close()
+			firstErr = fmt.Errorf("start %s: %w", b.key, err)
+			log.Printf("start instance %s failed: %v", b.key, err)
 			continue
 		}
-		started = append(started, inst)
+		started = append(started, b.inst)
 		healthy++
-		if p.isOwner {
+		if b.isOwner {
 			tunActive = true
-			ownerInst = inst
-			if p.tunTag != "" {
-				tunTag = p.tunTag
+			ownerInst = b.inst
+			if b.tunTag != "" {
+				tunTag = b.tunTag
 			}
 		}
 	}
 
 	c.instances = started
+	if len(started) > 0 {
+		c.appliedSig = sig
+	}
 	c.version.Store(res.Version)
 
 	c.stateMu.Lock()
@@ -1478,7 +1595,6 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 		c.lastError = firstErr.Error()
 	}
 	c.stateMu.Unlock()
-	c.applyMu.Unlock()
 	c.notifyWatchdog()
 
 	if healthy == 0 && firstErr != nil {
@@ -1489,6 +1605,7 @@ func (c *controller) applyConfigRes(res *pb.GetConfigRes) error {
 	if tunActive && len(allNodes) > 0 {
 		go c.autoProbeIfUnprobed()
 	}
+	go goruntime.GC()
 	return nil
 }
 
@@ -1508,6 +1625,7 @@ func (c *controller) shutdown() {
 		}
 	}
 	c.instances = nil
+	c.appliedSig = ""
 }
 
 func (c *controller) watchdogEligible() bool {
@@ -1764,6 +1882,12 @@ func (c *controller) clearError() {
 	c.stateMu.Lock()
 	c.lastError = ""
 	c.stateMu.Unlock()
+}
+
+func (c *controller) isTunActive() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.tunActive
 }
 
 func (c *controller) refreshHeapMBCached(now time.Time) int {

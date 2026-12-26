@@ -58,6 +58,10 @@ func (*staticHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			rr, _ := dns.NewRR("facebook.com. IN A 9.9.9.9")
 			ans.Answer = append(ans.Answer, rr)
 
+		case q.Name == "fake.google.com." && q.Qtype == dns.TypeA:
+			rr, _ := dns.NewRR("fake.google.com. 3600 IN A 198.18.0.1")
+			ans.Answer = append(ans.Answer, rr)
+
 		case q.Name == "ipv6.google.com." && q.Qtype == dns.TypeA:
 			rr, err := dns.NewRR("ipv6.google.com. IN A 8.8.8.7")
 			common.Must(err)
@@ -156,6 +160,34 @@ func TestUDPDNSTunnel(t *testing.T) {
 		}
 		if r := cmp.Diff(rr.A[:], net.IP{8, 8, 8, 8}); r != "" {
 			t.Error(r)
+		}
+		if rr.Hdr.Ttl != 600 {
+			t.Fatalf("expected TTL 600 for real IP, got %d", rr.Hdr.Ttl)
+		}
+	}
+
+	{
+		m1 := new(dns.Msg)
+		m1.Id = dns.Id()
+		m1.RecursionDesired = true
+		m1.Question = []dns.Question{{Name: "fake.google.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+
+		c := new(dns.Client)
+		in, _, err := c.Exchange(m1, "127.0.0.1:"+strconv.Itoa(int(serverPort)))
+		common.Must(err)
+
+		if len(in.Answer) != 1 {
+			t.Fatalf("expected 1 FakeDNS answer, got %d", len(in.Answer))
+		}
+		rr, ok := in.Answer[0].(*dns.A)
+		if !ok {
+			t.Fatal("not A record")
+		}
+		if r := cmp.Diff(rr.A[:], net.IP{198, 18, 0, 1}); r != "" {
+			t.Error(r)
+		}
+		if rr.Hdr.Ttl != 2 {
+			t.Fatalf("expected TTL 2 for FakeDNS IP, got %d", rr.Hdr.Ttl)
 		}
 	}
 
@@ -290,6 +322,19 @@ func TestTCPDNSTunnel(t *testing.T) {
 	if ptrResp.Rcode != dns.RcodeNameError || len(ptrResp.Question) != 1 || ptrResp.Question[0].Name != "1.0.19.172.in-addr.arpa." {
 		t.Fatalf("expected NXDOMAIN with echoed question, got: rcode=%v q=%+v", ptrResp.Rcode, ptrResp.Question)
 	}
+
+	// Verify non-IP query (TypeHTTPS=65) returns NOERROR with echoed question and empty answer instead of timing out
+	mHttps := new(dns.Msg)
+	mHttps.Id = dns.Id()
+	mHttps.RecursionDesired = true
+	mHttps.Question = []dns.Question{{Name: "google.com.", Qtype: dns.TypeHTTPS, Qclass: dns.ClassINET}}
+	httpsResp, _, err := c.Exchange(mHttps, "127.0.0.1:"+serverPort.String())
+	if err != nil {
+		t.Fatalf("HTTPS (Type65) exchange failed: %v", err)
+	}
+	if httpsResp.Rcode != dns.RcodeSuccess || len(httpsResp.Answer) != 0 || len(httpsResp.Question) != 1 || httpsResp.Question[0].Qtype != dns.TypeHTTPS {
+		t.Fatalf("expected NOERROR empty answer with echoed question for TypeHTTPS, got: rcode=%v ans=%d q=%+v", httpsResp.Rcode, len(httpsResp.Answer), httpsResp.Question)
+	}
 }
 
 func TestUDP2TCPDNSTunnel(t *testing.T) {
@@ -392,5 +437,18 @@ func TestUDP2TCPDNSTunnel(t *testing.T) {
 	}
 	if ptrResp.Rcode != dns.RcodeNameError || len(ptrResp.Question) != 1 || ptrResp.Question[0].Name != "1.0.19.172.in-addr.arpa." {
 		t.Fatalf("expected NXDOMAIN with echoed question, got: rcode=%v q=%+v", ptrResp.Rcode, ptrResp.Question)
+	}
+
+	// Verify non-IP query (TypeHTTPS=65) returns NOERROR with echoed question and empty answer instead of timing out
+	mHttps := new(dns.Msg)
+	mHttps.Id = dns.Id()
+	mHttps.RecursionDesired = true
+	mHttps.Question = []dns.Question{{Name: "google.com.", Qtype: dns.TypeHTTPS, Qclass: dns.ClassINET}}
+	httpsResp, _, err := c.Exchange(mHttps, "127.0.0.1:"+serverPort.String())
+	if err != nil {
+		t.Fatalf("HTTPS (Type65) exchange failed: %v", err)
+	}
+	if httpsResp.Rcode != dns.RcodeSuccess || len(httpsResp.Answer) != 0 || len(httpsResp.Question) != 1 || httpsResp.Question[0].Qtype != dns.TypeHTTPS {
+		t.Fatalf("expected NOERROR empty answer with echoed question for TypeHTTPS, got: rcode=%v ans=%d q=%+v", httpsResp.Rcode, len(httpsResp.Answer), httpsResp.Question)
 	}
 }

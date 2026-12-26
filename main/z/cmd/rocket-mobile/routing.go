@@ -195,12 +195,19 @@ func PrepareMobileServerJSONWithOptions(rawJSON string, isTunOwner bool, routeMo
 	case RouteModeWhitelist:
 		removeUnconditionalTunDirectRules(ownerDoc, tunTag, directTag)
 		removeTunFakeDNSProxyRules(ownerDoc, tunTag)
+		profile.FakeDNSDomains = []string{"geosite:geolocation-!cn", "geosite:gfw", "geosite:google"}
 		if targetProxy != "" {
 			appendRule(ownerDoc, map[string]any{
 				"type":        "field",
 				"inboundTag":  stringsToAnySlice(clientInboundTags),
 				"ip":          []any{"geoip:private"},
 				"outboundTag": directTag,
+			})
+			appendRule(ownerDoc, map[string]any{
+				"type":        "field",
+				"inboundTag":  stringsToAnySlice(clientInboundTags),
+				"domain":      []any{"geosite:geolocation-!cn", "geosite:gfw", "geosite:google"},
+				"outboundTag": targetProxy,
 			})
 			appendRule(ownerDoc, map[string]any{
 				"type":        "field",
@@ -257,7 +264,16 @@ func PrepareMobileServerJSONWithOptions(rawJSON string, isTunOwner bool, routeMo
 		}
 	default:
 		// blacklist: keep existing rules (selectedOutbound rewrite already applied).
+		ensureGoogleCompanionProxyRule(ownerDoc, tunTag, clientInboundTags, remoteTags)
 		if opts.BlockQuic && blockTag != "" {
+			prependRule(ownerDoc, map[string]any{
+				"type":        "field",
+				"inboundTag":  stringsToAnySlice(clientInboundTags),
+				"network":     "udp",
+				"port":        "443",
+				"ip":          []any{"198.18.0.0/15", "fc00::/18"},
+				"outboundTag": blockTag,
+			})
 			proxyDomains := collectProxyRuleDomains(ownerDoc, remoteTags)
 			if len(proxyDomains) > 0 {
 				prependRule(ownerDoc, map[string]any{
@@ -513,7 +529,46 @@ func injectMobileStrictCNDNS(doc map[string]any) {
 		"expectIPs":    []any{"geoip:cn"},
 		"skipFallback": true,
 	}
+	for _, entry := range servers {
+		srv, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag := strings.TrimSpace(asString(srv["tag"]))
+		if tag != "tun-dns-cn" && !strings.HasPrefix(tag, "tun-dns-cn-") {
+			continue
+		}
+		filtered := filterOutString(srv["domains"], "geosite:cn")
+		if len(filtered) == 0 {
+			delete(srv, "domains")
+		} else {
+			srv["domains"] = filtered
+		}
+	}
 	dnsCfg["servers"] = append([]any{strict}, servers...)
+}
+
+func filterOutString(raw any, drop string) []any {
+	var out []any
+	switch v := raw.(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" && !strings.EqualFold(s, drop) {
+			out = append(out, s)
+		}
+	case []any:
+		for _, item := range v {
+			if s := strings.TrimSpace(asString(item)); s != "" && !strings.EqualFold(s, drop) {
+				out = append(out, item)
+			}
+		}
+	case []string:
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" && !strings.EqualFold(s, drop) {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 func sliceContainsString(raw any, want string) bool {
@@ -692,6 +747,50 @@ func collectProxyRuleDomains(doc map[string]any, remoteTags map[string]struct{})
 		}
 	}
 	return out
+}
+
+func ensureGoogleCompanionProxyRule(doc map[string]any, tunTag string, clientInboundTags []string, remoteTags map[string]struct{}) {
+	routing, _ := doc["routing"].(map[string]any)
+	if routing == nil {
+		return
+	}
+	rules, _ := routing["rules"].([]any)
+	if len(rules) == 0 {
+		return
+	}
+	gfwIdx := -1
+	gfwOutTag := ""
+	for i, item := range rules {
+		rule, ok := item.(map[string]any)
+		if !ok || !ruleMatchesInboundTag(rule, tunTag) {
+			continue
+		}
+		outTag := strings.TrimSpace(asString(rule["outboundTag"]))
+		if _, isRemote := remoteTags[outTag]; !isRemote {
+			continue
+		}
+		if sliceContainsString(rule["domain"], "geosite:google") || sliceContainsString(rule["domains"], "geosite:google") {
+			return
+		}
+		if gfwIdx < 0 && (sliceContainsString(rule["domain"], "geosite:gfw") || sliceContainsString(rule["domains"], "geosite:gfw")) {
+			gfwIdx = i
+			gfwOutTag = outTag
+		}
+	}
+	if gfwIdx < 0 || gfwOutTag == "" {
+		return
+	}
+	companion := map[string]any{
+		"type":        "field",
+		"inboundTag":  stringsToAnySlice(clientInboundTags),
+		"domain":      []any{"geosite:google"},
+		"outboundTag": gfwOutTag,
+	}
+	updated := make([]any, 0, len(rules)+1)
+	updated = append(updated, rules[:gfwIdx+1]...)
+	updated = append(updated, companion)
+	updated = append(updated, rules[gfwIdx+1:]...)
+	routing["rules"] = updated
 }
 
 func prependRule(doc map[string]any, rule map[string]any) {

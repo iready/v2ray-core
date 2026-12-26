@@ -50,6 +50,12 @@ type Handler struct {
 	hostIndex     *hostBypassIndex
 	tunAddrSet    map[netip.Addr]struct{}
 	userspaceOnly bool
+
+	closeMu    sync.RWMutex
+	closing    bool
+	connWG     sync.WaitGroup
+	connCtx    context.Context
+	connCancel context.CancelFunc
 }
 
 func (h *Handler) SetUserspaceOnly(v bool) { h.userspaceOnly = v }
@@ -59,6 +65,7 @@ func NewHandler(ctx context.Context, dispatcher routing.Dispatcher, router routi
 	for _, a := range tunAddrs {
 		tunSet[a] = struct{}{}
 	}
+	connCtx, connCancel := context.WithCancel(ctx)
 	return &Handler{
 		ctx:           ctx,
 		dispatcher:    dispatcher,
@@ -71,14 +78,66 @@ func NewHandler(ctx context.Context, dispatcher routing.Dispatcher, router routi
 		excludeSet:    newPrefixSet(exclude),
 		hostIndex:     buildHostBypassIndex(bypassHosts),
 		tunAddrSet:    tunSet,
+		connCtx:       connCtx,
+		connCancel:    connCancel,
 	}
 }
+
+func (h *Handler) BeginClose() {
+	if h == nil {
+		return
+	}
+	h.closeMu.Lock()
+	h.closing = true
+	cancel := h.connCancel
+	h.closeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (h *Handler) WaitConnections(timeout time.Duration) {
+	if h == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		h.connWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+func (h *Handler) tryTrackConn() bool {
+	h.closeMu.RLock()
+	defer h.closeMu.RUnlock()
+	if h.closing {
+		return false
+	}
+	h.connWG.Add(1)
+	return true
+}
+
+var errRejectQUIC = errors.New("quic rejected by routing policy")
 
 func (h *Handler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr, routeContext stun.DirectRouteContext, timeout time.Duration) (stun.DirectRouteDestination, error) {
 	destAddr := destination.Addr
 	// 网页刷新会打大量 QUIC(UDP/443) 与局域网发现包；进 NAT/出站后再 blackhole 仍会占满 CPU/套接字。
 	if network == N.NetworkUDP && shouldDropUDP(destination) {
 		return nil, stun.ErrDrop
+	}
+	// 被策略拒绝的 QUIC (UDP/443) 立即返回非 ErrDrop 错误，使 gVisor/sing-tun 立即回 ICMP Port Unreachable 逼迫浏览器毫秒级回退 TCP/TLS。
+	if network == N.NetworkUDP && destination.Port == 443 && h.shouldRejectQUIC(source, destination) {
+		return nil, errRejectQUIC
 	}
 	// FakeDNS 池必须进 userspace（嗅探改写域名）；gvisor 对 ErrBypass 会 RST → connection refused。
 	if IsFakeDNSAddr(destAddr) {
@@ -132,7 +191,15 @@ func (h *Handler) isTunInterfaceAddr(addr netip.Addr) bool {
 }
 
 func (h *Handler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !h.tryTrackConn() {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+		return
+	}
 	go func() {
+		defer h.connWG.Done()
 		defer func() {
 			if onClose != nil {
 				onClose(nil)
@@ -186,6 +253,10 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, source M.Socksad
 
 	inboundCtx, cancel := context.WithCancel(inboundCtx)
 	defer cancel()
+	if h.connCtx != nil {
+		stopCancel := context.AfterFunc(h.connCtx, cancel)
+		defer stopCancel()
+	}
 	timer := signal.CancelAfterInactivity(inboundCtx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 
 	dialAt := time.Now()
@@ -325,7 +396,15 @@ func logTCPFlow(ctx context.Context, dest v2net.Destination, started time.Time, 
 }
 
 func (h *Handler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !h.tryTrackConn() {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+		return
+	}
 	go func() {
+		defer h.connWG.Done()
 		defer func() {
 			if onClose != nil {
 				onClose(nil)
@@ -357,6 +436,10 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 	// 取消上下文并关闭 SplitDispatcher，否则出站 ListenPacket 套接字会永久泄漏。
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if h.connCtx != nil {
+		stopCancel := context.AfterFunc(h.connCtx, cancel)
+		defer stopCancel()
+	}
 
 	inboundCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: h.tag})
 	inboundCtx = h.withSniffing(inboundCtx)
@@ -415,12 +498,24 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, source M.Soc
 	}
 }
 
+func (h *Handler) shouldRejectQUIC(source, destination M.Socksaddr) bool {
+	if h.router == nil || destination.Port != 443 {
+		return false
+	}
+	tag, _ := h.resolveOutboundTag(N.NetworkUDP, source, destination)
+	if tag != "blackhole" && tag != "block" {
+		return false
+	}
+	applog.LimitedPrintf("tun_quic_drop:"+destination.String(), "tun udp %s QUIC 已拒绝(ICMP)", destination)
+	return true
+}
+
 func (h *Handler) noteQUICDrop(source, remote M.Socksaddr) {
 	if h.router == nil || remote.Port != 443 {
 		return
 	}
 	tag, _ := h.resolveOutboundTag(N.NetworkUDP, source, remote)
-	if tag != "blackhole" {
+	if tag != "blackhole" && tag != "block" {
 		return
 	}
 	applog.LimitedPrintf("tun_quic_drop:"+remote.String(), "tun udp %s QUIC 已丢弃", remote)

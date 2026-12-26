@@ -92,15 +92,34 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 	_ = ctx
 	return protocolSnifferWithMetadata{
 		protocolSniffer: func(ctx context.Context, bytes []byte) (SniffResult, error) {
+			var targetNet net.Network
+			if ob := session.OutboundFromContext(ctx); ob != nil {
+				targetNet = ob.Target.Network
+			}
 			ipAddressInRangeValue := &ipAddressInRangeOpt{}
 			ctx = context.WithValue(ctx, ipAddressInRange, ipAddressInRangeValue)
 			result, err := fakeDNSSniffer.protocolSniffer(ctx, bytes)
 			if err == nil {
+				if bytes != nil {
+					for _, v := range others {
+						if v.network != net.Network_Unknown && targetNet != net.Network_Unknown && v.network != targetNet {
+							continue
+						}
+						if !v.metadataSniffer {
+							if res, payloadErr := v.protocolSniffer(ctx, bytes); payloadErr == nil && res != nil && res.Domain() != "" {
+								return DNSThenOthersSniffResult{domainName: res.Domain(), protocolOriginalName: res.Protocol()}, nil
+							}
+						}
+					}
+				}
 				return result, nil
 			}
 			if ipAddressInRangeValue.addressInRange != nil {
 				if *ipAddressInRangeValue.addressInRange {
 					for _, v := range others {
+						if v.network != net.Network_Unknown && targetNet != net.Network_Unknown && v.network != targetNet {
+							continue
+						}
 						if v.metadataSniffer || bytes != nil {
 							if result, err := v.protocolSniffer(ctx, bytes); err == nil {
 								return DNSThenOthersSniffResult{domainName: result.Domain(), protocolOriginalName: result.Protocol()}, nil

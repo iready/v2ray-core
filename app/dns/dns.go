@@ -105,7 +105,86 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 	return s, nil
 }
 
+func isFakeDNSNameServer(ns *NameServer) bool {
+	if ns == nil {
+		return false
+	}
+	if ns.FakeDns != nil {
+		return true
+	}
+	if ns.Address == nil {
+		return false
+	}
+	dest := ns.Address.AsDestination()
+	return dest.Address != nil && dest.Address.Family().IsDomain() && strings.EqualFold(strings.TrimSpace(dest.Address.Domain()), "fakedns")
+}
+
+func isBroadCNGeoSiteRule(ruleName string) bool {
+	switch strings.ToLower(strings.TrimSpace(ruleName)) {
+	case "geosite:cn", "geosite:geolocation-cn":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShadowedByFakeDNS(fakeFull, fakeSub map[string]struct{}, d *NameServer_PriorityDomain) bool {
+	if d == nil {
+		return false
+	}
+	if d.Type != DomainMatchingType_Full && d.Type != DomainMatchingType_Subdomain {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.Domain), "."))
+	if host == "" {
+		return false
+	}
+	if _, ok := fakeFull[host]; ok {
+		return true
+	}
+	for s := host; s != ""; {
+		if _, ok := fakeSub[s]; ok {
+			return true
+		}
+		dot := strings.IndexByte(s, '.')
+		if dot < 0 {
+			break
+		}
+		s = s[dot+1:]
+	}
+	return false
+}
+
 func establishDomainRules(s *DNS, config *Config, nsClientMap map[int]int) error {
+	var fakeFull, fakeSub map[string]struct{}
+	for _, ns := range config.NameServer {
+		if !isFakeDNSNameServer(ns) {
+			continue
+		}
+		for _, domain := range ns.PrioritizedDomain {
+			if domain == nil {
+				continue
+			}
+			host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain.Domain), "."))
+			if host == "" {
+				continue
+			}
+			switch domain.Type {
+			case DomainMatchingType_Full:
+				if fakeFull == nil {
+					fakeFull = make(map[string]struct{})
+				}
+				fakeFull[host] = struct{}{}
+			case DomainMatchingType_Subdomain:
+				if fakeSub == nil {
+					fakeSub = make(map[string]struct{})
+				}
+				fakeSub[host] = struct{}{}
+			}
+		}
+	}
+	hasFakeMatcher := len(fakeFull) > 0 || len(fakeSub) > 0
+
 	domainRuleCount := 0
 	for _, ns := range config.NameServer {
 		domainRuleCount += len(ns.PrioritizedDomain)
@@ -125,6 +204,7 @@ func establishDomainRules(s *DNS, config *Config, nsClientMap map[int]int) error
 	}
 	for nsIdx, ns := range config.NameServer {
 		clientIdx := nsClientMap[nsIdx]
+		isFakeNS := isFakeDNSNameServer(ns)
 		var rules []string
 		ruleCurr := 0
 		ruleIter := 0
@@ -134,8 +214,10 @@ func establishDomainRules(s *DNS, config *Config, nsClientMap map[int]int) error
 				return newError("failed to create prioritized domain").Base(err).AtWarning()
 			}
 			originalRuleIdx := ruleCurr
+			originalRuleName := ""
 			if ruleCurr < len(ns.OriginalRules) {
 				rule := ns.OriginalRules[ruleCurr]
+				originalRuleName = rule.Rule
 				if ruleCurr >= len(rules) {
 					rules = append(rules, rule.Rule)
 				}
@@ -147,6 +229,9 @@ func establishDomainRules(s *DNS, config *Config, nsClientMap map[int]int) error
 			} else { // No original rule, generate one according to current domain matcher (majorly for compatibility with tests)
 				rules = append(rules, domainRule.String())
 				ruleCurr++
+			}
+			if hasFakeMatcher && !isFakeNS && isBroadCNGeoSiteRule(originalRuleName) && isShadowedByFakeDNS(fakeFull, fakeSub, domain) {
+				continue
 			}
 			midx := domainMatcher.Add(domainRule)
 			matcherInfos[midx] = DomainMatcherInfo{

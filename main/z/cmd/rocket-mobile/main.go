@@ -30,8 +30,8 @@ func main() {
 		return
 	}
 
-	debug.SetMemoryLimit(96 << 20)
-	debug.SetGCPercent(75)
+	debug.SetMemoryLimit(256 << 20)
+	debug.SetGCPercent(100)
 
 	ring := newLogRing(logRingCapacity)
 	stopTee := installLogTee(ring)

@@ -296,6 +296,9 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 		return metaresult, nil
 	}
 	if contentErr == nil && metadataErr == nil {
+		if contentResult.Domain() != "" {
+			return contentResult, nil
+		}
 		return CompositeResult(metaresult, contentResult), nil
 	}
 	return contentResult, contentErr
