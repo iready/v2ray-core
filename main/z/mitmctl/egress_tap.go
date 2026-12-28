@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	gonet "net"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	gocert "github.com/lqqyt2423/go-mitmproxy/cert"
 	v2net "github.com/v2fly/v2ray-core/v5/common/net"
 	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
+	"github.com/v2fly/v2ray-core/v5/main/z/sirillm"
 )
 
 const (
@@ -40,6 +42,7 @@ type EgressTapEngine struct {
 	rewrite      *RewriteAddon
 	recorder     *RecorderAddon
 	reporter     *ReportAddon
+	siriLLM      *sirillm.Engine
 	reportHost   string
 	tags         []string
 	active       atomic.Bool
@@ -94,6 +97,15 @@ func NewEgressTapEngine(
 	}
 	eng.active.Store(profile.Enabled && len(tags) > 0 && ca != nil)
 	return eng
+}
+
+// SetSiriLLM 挂载内置 Siri 大模型透明接管引擎（可在通用 MITM 关闭时独立启用）。
+func (e *EgressTapEngine) SetSiriLLM(eng *sirillm.Engine) {
+	if e == nil {
+		return
+	}
+	e.siriLLM = eng
+	e.active.Store(((e.profile.Enabled && len(e.tags) > 0) || (eng != nil && eng.Enabled())) && e.ca != nil)
 }
 
 func (e *EgressTapEngine) Close() {
@@ -173,16 +185,6 @@ func (e *EgressTapEngine) ShouldTap(tag string, dest v2net.Destination) bool {
 	if !e.Active() || dest.Network != v2net.Network_TCP || !dest.IsValid() {
 		return false
 	}
-	tagMatched := false
-	for _, t := range e.tags {
-		if strings.EqualFold(t, strings.TrimSpace(tag)) {
-			tagMatched = true
-			break
-		}
-	}
-	if !tagMatched {
-		return false
-	}
 
 	host := ""
 	if dest.Address.Family().IsIP() {
@@ -196,6 +198,25 @@ func (e *EgressTapEngine) ShouldTap(tag string, dest v2net.Destination) bool {
 	}
 	hostLower := strings.ToLower(strings.TrimSpace(host))
 	if hostLower == "" || hostLower == "localhost" {
+		return false
+	}
+
+	// Siri 大模型启用时，无视通用 MITM 的出站白名单与 SSL 过滤，直接接管三个千问相关域名。
+	if e.siriLLM != nil && e.siriLLM.Enabled() && sirillm.IsSiriHost(hostLower) {
+		return true
+	}
+
+	if !e.profile.Enabled {
+		return false
+	}
+	tagMatched := false
+	for _, t := range e.tags {
+		if strings.EqualFold(t, strings.TrimSpace(tag)) {
+			tagMatched = true
+			break
+		}
+	}
+	if !tagMatched {
 		return false
 	}
 	if e.reportHost != "" && strings.EqualFold(hostLower, e.reportHost) {
@@ -278,6 +299,9 @@ func (e *EgressTapEngine) Handle(
 					cn = dest.Address.String()
 				}
 				sniHost = cn
+				if sirillm.IsSiriHost(cn) {
+					stdlog.Printf("[siri-llm] tls ClientHello sni=%s protos=%v versions=%x", cn, hello.SupportedProtos, hello.SupportedVersions)
+				}
 				return e.ca.GetCert(cn)
 			},
 		}
@@ -287,6 +311,9 @@ func (e *EgressTapEngine) Handle(
 			failHost := sniHost
 			if failHost == "" && dest.Address != nil {
 				failHost = dest.Address.String()
+			}
+			if sirillm.IsSiriHost(failHost) {
+				stdlog.Printf("[siri-llm] tls handshake failed host=%s err=%v", failHost, err)
 			}
 			if e.flows != nil {
 				e.flows.RecordTLSFailure(tag, failHost, uint16(dest.Port), classifyTLSHandshakeError(err))
@@ -386,12 +413,17 @@ func (e *EgressTapEngine) serveHTTPLoop(
 			return e.handleUpgradeTunnel(ctx, scheme, httpReq, reqURL, origDest, clientConn, br, dialUpstream)
 		}
 
-		streamReq := httpReq.ContentLength < 0 || httpReq.ContentLength > egressMaxBodyBytes
+		isSiriRoute := e.siriLLM != nil && e.siriLLM.Enabled() && sirillm.MatchRoute(reqURL.Host, reqURL.Path) != sirillm.RouteNone
+		streamReq := !isSiriRoute && (httpReq.ContentLength < 0 || httpReq.ContentLength > egressMaxBodyBytes)
 		var reqBody []byte
 		var reqPreview *limitedBuffer
 		if !streamReq {
 			var rerr error
-			reqBody, rerr = io.ReadAll(httpReq.Body)
+			if isSiriRoute {
+				reqBody, rerr = io.ReadAll(io.LimitReader(httpReq.Body, sirillm.MaxRequestBodyBytes))
+			} else {
+				reqBody, rerr = io.ReadAll(httpReq.Body)
+			}
 			_ = httpReq.Body.Close()
 			if rerr != nil {
 				return rerr
@@ -413,6 +445,27 @@ func (e *EgressTapEngine) serveHTTPLoop(
 		}
 		if e.flows != nil {
 			e.flows.SetOutboundTag(flow.ID, tag)
+		}
+
+		if isSiriRoute {
+			if siriResp, handled := e.siriLLM.HandleHTTP(ctx, httpReq.Method, reqURL, httpReq.Header, reqBody); handled && siriResp != nil {
+				flow.Response = &FlowResponse{
+					StatusCode: siriResp.StatusCode,
+					Header:     siriResp.Header,
+					Body:       siriResp.Body,
+				}
+				if e.recorder != nil {
+					e.recorder.Request(flow)
+					e.recorder.Response(flow)
+				}
+				if err := writeProxyHTTPResponse(clientConn, flow.Response, httpReq.ProtoMajor, httpReq.ProtoMinor, httpReq.Close); err != nil {
+					return err
+				}
+				if httpReq.Close {
+					return nil
+				}
+				continue
+			}
 		}
 
 		if e.mapRemote != nil {

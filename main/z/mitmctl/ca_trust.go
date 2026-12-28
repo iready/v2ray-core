@@ -24,6 +24,8 @@ type CATrustStatus struct {
 	CERPath        string `json:"cer_path,omitempty"`
 	CanAutoInstall bool   `json:"can_auto_install"`
 	Detail         string `json:"detail,omitempty"`
+	SystemTrusted  bool   `json:"system_trusted"`
+	SystemTrustCmd string `json:"system_trust_cmd,omitempty"`
 }
 
 // CAInfo 返回当前根 CA 状态及公钥衍生路径（仅公钥文件，不含私钥）。
@@ -83,7 +85,9 @@ func buildCATrustStatus(rootCert *x509.Certificate) *CATrustStatus {
 	}
 
 	cerPath := filepath.Join(CertDir(), caCertCER)
+	pemPath := CACertPath()
 	installed, store, canAuto, detail := checkCATrust(rootCert, sha1Hex, cerPath)
+	sysTrusted, sysCmd := checkSystemCATrust(rootCert, sha1Hex, pemPath)
 	return &CATrustStatus{
 		Installed:      installed,
 		Store:          store,
@@ -92,10 +96,12 @@ func buildCATrustStatus(rootCert *x509.Certificate) *CATrustStatus {
 		SHA256:         sha256Hex,
 		AndroidHash:    AndroidSubjectHashOld(rootCert),
 		NotAfter:       rootCert.NotAfter.UTC().Format(time.RFC3339),
-		PEMPath:        CACertPath(),
+		PEMPath:        pemPath,
 		CERPath:        cerPath,
 		CanAutoInstall: canAuto,
 		Detail:         detail,
+		SystemTrusted:  sysTrusted,
+		SystemTrustCmd: sysCmd,
 	}
 }
 

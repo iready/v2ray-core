@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+
+	coredns "github.com/v2fly/v2ray-core/v5/app/dns"
 )
 
 func ensureDirectBypassRoute(network, address string) {
@@ -40,6 +42,9 @@ func ensureDirectBypassForIP(ip net.IP) {
 // FakeDNS 池、私网、CGNAT 不加。
 func prepareDirectOutboundBypass(addr netip.Addr) {
 	if !shouldOSBypassDirectAddr(addr) {
+		return
+	}
+	if coredns.IsBypassExcludedIP(addr.String()) {
 		return
 	}
 	defaultManager.ensureBypassHost(addr.String())

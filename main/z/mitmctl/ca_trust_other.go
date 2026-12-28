@@ -18,3 +18,7 @@ func installCATrust(_ string) error {
 func uninstallCATrust(_ string) error {
 	return fmt.Errorf("当前平台不支持自动卸载系统根证书")
 }
+
+func checkSystemCATrust(_ *x509.Certificate, _, _ string) (bool, string) {
+	return false, ""
+}

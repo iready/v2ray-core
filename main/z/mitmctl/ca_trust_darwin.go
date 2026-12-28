@@ -66,3 +66,24 @@ func uninstallCATrust(sha1Hex string) error {
 	}
 	return nil
 }
+
+// checkSystemCATrust 检测 macOS 系统级钥匙串（/Library/Keychains/System.keychain）是否已信任该根 CA。
+// macOS 上 Siri 的 BlackPowderInferenceExtension 以 _modelmanagerd 系统账户运行，必须信任到系统级。
+func checkSystemCATrust(rootCert *x509.Certificate, sha1Hex, pemPath string) (bool, string) {
+	cmdStr := fmt.Sprintf("sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain %q", pemPath)
+	cn := strings.TrimSpace(rootCert.Subject.CommonName)
+	args := []string{"find-certificate", "-a", "-Z"}
+	if cn != "" {
+		args = append(args, "-c", cn)
+	}
+	args = append(args, "/Library/Keychains/System.keychain")
+	out, err := exec.Command("security", args...).CombinedOutput()
+	if err != nil || !strings.Contains(strings.ToUpper(string(out)), sha1Hex) {
+		return false, cmdStr
+	}
+	trustOut, err := exec.Command("security", "dump-trust-settings", "-d").CombinedOutput()
+	if err == nil && (cn == "" || strings.Contains(string(trustOut), cn)) {
+		return true, cmdStr
+	}
+	return false, cmdStr
+}
