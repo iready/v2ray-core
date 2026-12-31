@@ -3,7 +3,9 @@
 package tunctl
 
 import (
+	"log"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -152,14 +154,35 @@ func (m *Manager) ApplyDNS() error { return ensureWindowsNrpt() }
 
 func (m *Manager) RefreshDNS() error { return nil }
 
+func clearWindowsTunDNS(ifName string) {
+	ifName = strings.TrimSpace(ifName)
+	if ifName == "" {
+		return
+	}
+	_, _ = runHidden("netsh", "interface", "ipv4", "set", "dnsservers", "name="+ifName, "source=static", "address=none", "validate=no")
+}
+
+func restoreWindowsTunDNS(ifName string) {
+	ifName = strings.TrimSpace(ifName)
+	if ifName == "" {
+		return
+	}
+	_, _ = runHidden("netsh", "interface", "ipv4", "set", "dnsservers", "name="+ifName, "source=static", "address=127.0.0.1", "validate=no")
+}
+
 func (m *Manager) SuspendRoutes() error {
 	m.mu.Lock()
 	active := m.active
+	ifName := m.ifName
 	m.mu.Unlock()
 	if !active {
 		return nil
 	}
 	clearWindowsNrpt()
+	clearWindowsTunDNS(ifName)
+	if err := singtun.SuspendAutoRoutes(); err != nil {
+		log.Printf("suspend windows auto routes: %v", err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.active {
@@ -170,8 +193,8 @@ func (m *Manager) SuspendRoutes() error {
 	return nil
 }
 
-// ResumeRoutes 只恢复 ApplyRoutes/ApplyDNS 装的东西。劫持路由是 sing-tun 按 RouteExclude 切好的分段，
-// 不能再补 0.0.0.0/0：那会把私网/绕行段拉回 TUN，Windows 上 ErrBypass 只会回 RST。
+// ResumeRoutes 恢复 sing-tun 自动分段路由、FakeDNS 路由、TUN DNS 与 NRPT。
+// 不能补 0.0.0.0/0：那会把私网/绕行段拉回 TUN，Windows 上 ErrBypass 只会回 RST。
 func (m *Manager) ResumeRoutes() error {
 	m.mu.Lock()
 	active := m.active
@@ -188,9 +211,13 @@ func (m *Manager) ResumeRoutes() error {
 	if err != nil {
 		return err
 	}
+	if err := singtun.ResumeAutoRoutes(); err != nil {
+		return err
+	}
 	if err := ensureWindowsFakeDNSRoute(idx, ip); err != nil {
 		return err
 	}
+	restoreWindowsTunDNS(name)
 	if err := ensureWindowsNrpt(); err != nil {
 		return err
 	}

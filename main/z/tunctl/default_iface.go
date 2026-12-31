@@ -83,6 +83,15 @@ func syncAutoBindSnap(name string) {
 	}
 }
 
+// clearAutoBindSnap 在默认网卡消失时清掉自动绑定快照，避免 CurrentBindInterface 回落到已失效网卡。
+func clearAutoBindSnap() {
+	bindIfaceMu.Lock()
+	defer bindIfaceMu.Unlock()
+	if bindIfaceAuto && bindIfaceManual == "" {
+		bindIfaceSnap = ""
+	}
+}
+
 // BindInterfaceAuto 是否使用自动探测（非用户指定）。
 func BindInterfaceAuto() bool {
 	bindIfaceMu.RLock()

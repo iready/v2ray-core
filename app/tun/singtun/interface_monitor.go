@@ -33,7 +33,7 @@ func attachInterfaceMonitors(opts *stun.Options) error {
 	imMu.Lock()
 	defer imMu.Unlock()
 	if imRefs == 0 {
-		log := nopLogger{}
+		log := monitorLogger{}
 		netMon, err := stun.NewNetworkUpdateMonitor(log)
 		if err != nil {
 			return err

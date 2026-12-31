@@ -62,12 +62,22 @@ func TestDialBindCacheFollowsUpdate(t *testing.T) {
 		t.Fatalf("CurrentBindInterface: got %q", got)
 	}
 	onDialBindIfaceUpdate("")
-	if got := getDialBindIface(); got != "en1" {
-		t.Fatalf("empty update should keep last: got %q", got)
+	if got := getDialBindIface(); got != "" {
+		t.Fatalf("empty update should clear bind iface: got %q", got)
+	}
+	bindIfaceMu.RLock()
+	snap := bindIfaceSnap
+	bindIfaceMu.RUnlock()
+	if snap != "" {
+		t.Fatalf("empty update should clear auto bind snap: got %q", snap)
+	}
+	onDialBindIfaceUpdate("en2")
+	if got := getDialBindIface(); got != "en2" {
+		t.Fatalf("after recover: got %q", got)
 	}
 	for _, virt := range []string{"utun4", "utun5", "tun0", "tap0", "wg0", "OpenVPN Wintun", "OpenVPN TAP-Windows6"} {
 		onDialBindIfaceUpdate(virt)
-		if got := getDialBindIface(); got != "en1" {
+		if got := getDialBindIface(); got != "en2" {
 			t.Fatalf("virtual iface %q must not hijack bind iface: got %q", virt, got)
 		}
 	}

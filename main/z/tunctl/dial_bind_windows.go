@@ -26,11 +26,19 @@ func bindOutboundToInterface(network, address string, fd uintptr, device string)
 	}
 	handle := windows.Handle(fd)
 	if strings.HasSuffix(network, "6") {
-		return windows.SetsockoptInt(handle, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIndex)
+		if err := windows.SetsockoptInt(handle, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIndex); err != nil {
+			internet.ForgetInterfaceIndex()
+			return err
+		}
+		return nil
 	}
 	// Windows IPv4 IP_UNICAST_IF：network-order 接口 index（与 sockopt_windows 一致）。
 	var be [4]byte
 	binary.BigEndian.PutUint32(be[:], uint32(ifIndex))
 	idx := int(*(*uint32)(unsafe.Pointer(&be[0])))
-	return windows.SetsockoptInt(handle, windows.IPPROTO_IP, ipUnicastIf, idx)
+	if err := windows.SetsockoptInt(handle, windows.IPPROTO_IP, ipUnicastIf, idx); err != nil {
+		internet.ForgetInterfaceIndex()
+		return err
+	}
+	return nil
 }

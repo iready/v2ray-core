@@ -2,8 +2,10 @@ package singtun
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/sagernet/sing/common/logger"
+	"github.com/v2fly/v2ray-core/v5/main/z/applog"
 )
 
 type nopLogger struct{}
@@ -24,3 +26,24 @@ func (nopLogger) FatalContext(ctx context.Context, args ...any) {}
 func (nopLogger) PanicContext(ctx context.Context, args ...any) {}
 
 var _ logger.ContextLogger = nopLogger{}
+
+// monitorLogger forwards interface/network monitor warnings and errors to applog so
+// transient route-change failures are not silently swallowed.
+type monitorLogger struct {
+	nopLogger
+}
+
+func (monitorLogger) Warn(args ...any) {
+	msg := fmt.Sprint(args...)
+	applog.LimitedPrintf("iface_mon_warn:"+msg, "iface monitor warn: %s", msg)
+}
+
+func (monitorLogger) Error(args ...any) {
+	msg := fmt.Sprint(args...)
+	applog.LimitedPrintf("iface_mon_err:"+msg, "iface monitor error: %s", msg)
+}
+
+func (l monitorLogger) WarnContext(_ context.Context, args ...any)  { l.Warn(args...) }
+func (l monitorLogger) ErrorContext(_ context.Context, args ...any) { l.Error(args...) }
+
+var _ logger.ContextLogger = monitorLogger{}

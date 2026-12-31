@@ -4,6 +4,8 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 )
 
 // 劫持路由的唯一真相：用户开着 TUN 且引擎在跑、有默认网卡、国内不是大面积断网。
@@ -328,6 +330,7 @@ func noteDefaultIface(name string) {
 		return
 	}
 	if wasGone {
+		singtun.SetInterfaceOffline(false)
 		if since.IsZero() {
 			log.Printf("默认网卡恢复 %s", name)
 		} else {
@@ -348,6 +351,7 @@ func confirmIfaceGone(gen uint64) {
 	ifaceGoneTimer = nil
 	hijackBits.ifaceGone = true
 	hijackMu.Unlock()
+	singtun.SetInterfaceOffline(true)
 	_ = syncHijack()
 }
 
@@ -355,6 +359,7 @@ func noteGatewayAbsent() {
 	hijackMu.Lock()
 	hijackBits.ifaceGone = true
 	hijackMu.Unlock()
+	singtun.SetInterfaceOffline(true)
 }
 
 func noteGateway(gw string) {
@@ -362,6 +367,7 @@ func noteGateway(gw string) {
 	hijackBits.ifaceGone = false
 	hijackBits.physicalGateway = gw
 	hijackMu.Unlock()
+	singtun.SetInterfaceOffline(false)
 }
 
 func noteExternalVPN(iface string) (changed bool, active bool) {
@@ -396,6 +402,7 @@ func resetHijackBits() {
 	if timer != nil {
 		timer.Stop()
 	}
+	singtun.SetInterfaceOffline(false)
 	hijackLogMu.Lock()
 	hijackPausedSince = time.Time{}
 	hijackLastReason = ""

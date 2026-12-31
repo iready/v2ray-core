@@ -37,6 +37,17 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+const maxLiveTUNConns = 4096
+
+var (
+	ifaceOffline        atomic.Bool
+	errInterfaceOffline = errors.New("default network interface offline")
+)
+
+func SetInterfaceOffline(offline bool) { ifaceOffline.Store(offline) }
+
+func InterfaceOffline() bool { return ifaceOffline.Load() }
+
 type Handler struct {
 	ctx           context.Context
 	dispatcher    routing.Dispatcher
@@ -53,6 +64,7 @@ type Handler struct {
 
 	closeMu    sync.RWMutex
 	closing    bool
+	liveConns  atomic.Int32
 	connWG     sync.WaitGroup
 	connCtx    context.Context
 	connCancel context.CancelFunc
@@ -123,8 +135,22 @@ func (h *Handler) tryTrackConn() bool {
 	if h.closing {
 		return false
 	}
+	if InterfaceOffline() {
+		applog.LimitedPrintf("tun_iface_offline", "tun 新连接已拒绝: 默认网卡离线")
+		return false
+	}
+	if n := h.liveConns.Add(1); n > maxLiveTUNConns {
+		h.liveConns.Add(-1)
+		applog.LimitedPrintf("tun_conn_limit", "tun 新连接已拒绝: 并发达到上限 %d", maxLiveTUNConns)
+		return false
+	}
 	h.connWG.Add(1)
 	return true
+}
+
+func (h *Handler) releaseConn() {
+	h.liveConns.Add(-1)
+	h.connWG.Done()
 }
 
 var errRejectQUIC = errors.New("quic rejected by routing policy")
@@ -151,6 +177,12 @@ func (h *Handler) PrepareConnection(network string, source M.Socksaddr, destinat
 			return ping.ConnectDestination(context.Background(), nopLogger{}, nil, destAddr, routeContext, timeout)
 		}
 		return nil, stun.ErrBypass
+	}
+	if InterfaceOffline() {
+		if network == N.NetworkUDP || network == N.NetworkICMP {
+			return nil, stun.ErrDrop
+		}
+		return nil, errInterfaceOffline
 	}
 	return nil, nil
 }
@@ -199,7 +231,7 @@ func (h *Handler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 		return
 	}
 	go func() {
-		defer h.connWG.Done()
+		defer h.releaseConn()
 		defer func() {
 			if onClose != nil {
 				onClose(nil)
@@ -404,7 +436,7 @@ func (h *Handler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 		return
 	}
 	go func() {
-		defer h.connWG.Done()
+		defer h.releaseConn()
 		defer func() {
 			if onClose != nil {
 				onClose(nil)

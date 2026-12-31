@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -12,9 +13,15 @@ import (
 	proxydns "github.com/v2fly/v2ray-core/v5/proxy/dns"
 )
 
-var liveUDP atomic.Int32
-var LiveTCP atomic.Int32
-var UploadBytes, DownloadBytes atomic.Uint64
+var (
+	liveUDP atomic.Int32
+	LiveTCP atomic.Int32
+	UploadBytes, DownloadBytes atomic.Uint64
+
+	activeTunMu   sync.Mutex
+	activeTunIf   stun.Tun
+	activeTunOpts stun.Options
+)
 
 const (
 	icmpTimeout = 5 * time.Second
@@ -127,13 +134,57 @@ func StartWithOptions(ctx context.Context, opts stun.Options, stackName string, 
 	active = append(active, opts.Inet6Address...)
 	proxydns.SetActiveTunPrefixes(active)
 
+	activeTunMu.Lock()
+	activeTunIf = tunIf
+	activeTunOpts = opts
+	activeTunMu.Unlock()
+
 	return &Engine{tunIf: tunIf, tunStack: tunStack, cancel: engineCancel, handler: handler}, nil
+}
+
+func SuspendAutoRoutes() error {
+	activeTunMu.Lock()
+	tunIf := activeTunIf
+	opts := activeTunOpts
+	activeTunMu.Unlock()
+	if tunIf == nil || !opts.AutoRoute || opts.EXP_ExternalConfiguration {
+		return nil
+	}
+	all4 := []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0)}
+	all6 := []netip.Prefix{netip.PrefixFrom(netip.IPv6Unspecified(), 0)}
+	empty := opts
+	if len(opts.Inet4Address) > 0 {
+		empty.Inet4RouteAddress = all4
+		empty.Inet4RouteExcludeAddress = all4
+	}
+	if len(opts.Inet6Address) > 0 {
+		empty.Inet6RouteAddress = all6
+		empty.Inet6RouteExcludeAddress = all6
+	}
+	return tunIf.UpdateRouteOptions(empty)
+}
+
+func ResumeAutoRoutes() error {
+	activeTunMu.Lock()
+	tunIf := activeTunIf
+	opts := activeTunOpts
+	activeTunMu.Unlock()
+	if tunIf == nil || !opts.AutoRoute || opts.EXP_ExternalConfiguration {
+		return nil
+	}
+	return tunIf.UpdateRouteOptions(opts)
 }
 
 func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
+	activeTunMu.Lock()
+	if activeTunIf == e.tunIf {
+		activeTunIf = nil
+		activeTunOpts = stun.Options{}
+	}
+	activeTunMu.Unlock()
 	proxydns.SetActiveTunPrefixes(nil)
 	defer detachInterfaceMonitors()
 	if e.handler != nil {

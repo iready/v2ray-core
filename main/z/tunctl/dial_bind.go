@@ -110,9 +110,16 @@ func onDialBindIfaceUpdate(name string) {
 	if name != "" && isVirtualBindIfaceName(name) {
 		return
 	}
-	if name != "" && BindInterfaceAuto() {
-		setDialBindIface(name)
-		syncAutoBindSnap(name)
+	if BindInterfaceAuto() {
+		if name == "" {
+			if getDialBindIface() != "" {
+				setDialBindIface("")
+			}
+			clearAutoBindSnap()
+		} else {
+			setDialBindIface(name)
+			syncAutoBindSnap(name)
+		}
 	}
 	noteDefaultIface(name)
 }
