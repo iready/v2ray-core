@@ -5,25 +5,15 @@ package tunctl
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
-const helperReadyPoll = 2 * time.Second
-
-// WaitReady 轮询直到 Privileged Helper 可响应，或快速失败（避免无 Helper 时卡 90s）。
+// WaitReady 单进程模式下立即检查是否具备 root 权限。
 func WaitReady(ctx context.Context) error {
-	deadline := time.Now().Add(8 * time.Second)
-	for {
-		if Default().HelperInstalled() {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("helper not installed or not responding (open admin UI → TUN → 安装 Helper)")
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("helper not ready: %w", ctx.Err())
-		case <-time.After(helperReadyPoll):
-		}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("tun readiness canceled: %w", err)
 	}
+	if !IsElevated() {
+		return fmt.Errorf("rocket 需要以 root 提权运行才能开启 TUN（设置 → 权限与自启 → 开启提权自启，或 sudo 运行）")
+	}
+	return nil
 }

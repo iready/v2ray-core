@@ -64,6 +64,7 @@ func Start() (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
+	rvstore.EnsureUserOwned(dir)
 	w := newDailyFile(dir)
 	if err := w.open(time.Now()); err != nil {
 		return "", err
@@ -294,10 +295,12 @@ func (d *dailyFile) writeSync(p []byte) {
 
 func (d *dailyFile) open(now time.Time) error {
 	day := now.Format(dayFmt)
-	f, err := os.OpenFile(filepath.Join(d.dir, "rocket-"+day+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logPath := filepath.Join(d.dir, "rocket-"+day+".log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
+	rvstore.EnsureUserOwned(logPath)
 	// 运行时致命错误（未兜住的 panic、并发写 map）绕过 log，只能靠这里写进文件。
 	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
 	if d.bw != nil {

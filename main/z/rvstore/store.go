@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,11 +65,14 @@ type Store struct {
 func NewStore() *Store { return &Store{} }
 
 func ConfigDir() string {
+	if explicit := strings.TrimSpace(os.Getenv("ROCKET_DATA_DIR")); explicit != "" {
+		return filepath.Clean(explicit)
+	}
 	if useSystemConfigDir() {
 		return systemDir
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	home := UserHomeDir()
+	if home == "" {
 		return systemDir
 	}
 	return filepath.Join(home, dirName)
@@ -151,9 +155,11 @@ func (s *Store) Save(file *AgentFile) error {
 }
 
 func (s *Store) saveLocked(file *AgentFile) error {
-	if err := os.MkdirAll(ConfigDir(), 0755); err != nil {
+	dir := ConfigDir()
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
+	EnsureUserOwned(dir)
 	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
@@ -209,6 +215,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
+	EnsureUserOwned(path)
 	cleanup = false
 	return nil
 }

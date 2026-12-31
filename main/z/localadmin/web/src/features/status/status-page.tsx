@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
+  KeyRound,
+  Loader2,
   Power,
   RefreshCw,
   RotateCw,
   Route,
   Search,
+  Shield,
   Trash2,
   X,
 } from 'lucide-react'
@@ -16,14 +20,19 @@ import { toast } from 'sonner'
 import {
   apiErrorMessage,
   clearFaults,
+  fetchConfig,
   fetchFaultCopy,
   fetchStatus,
+  installAutostart,
   probeOutboundReach,
   reconnect,
+  relaunchAutostart,
   restartAgent,
+  saveConfig,
   setProcessPriority,
   stopAgent,
   tunTrafficLabel,
+  waitForElevatedReady,
   type InboundSnapshot,
   type OutboundReach,
   type OutboundSnapshot,
@@ -339,6 +348,47 @@ export default function StatusPage() {
     intervalMs: 2000,
     paused: restarting || stopping,
   })
+  const [onboardToken, setOnboardToken] = useState('')
+  const [onboardSaving, setOnboardSaving] = useState(false)
+  const [autostartBusy, setAutostartBusy] = useState(false)
+
+  async function handleQuickTokenSave(): Promise<void> {
+    const token = onboardToken.trim()
+    if (!token || onboardSaving) return
+    setOnboardSaving(true)
+    try {
+      const cfg = await fetchConfig()
+      await saveConfig({ ...cfg, mode: 'remote', token })
+      toast.success('Token 已保存，正在连接服务器…')
+      await refresh()
+    } catch (e: unknown) {
+      toast.error(apiErrorMessage(e, '保存 Token 失败'))
+    } finally {
+      setOnboardSaving(false)
+    }
+  }
+
+  async function handleQuickElevate(): Promise<void> {
+    if (autostartBusy) return
+    setAutostartBusy(true)
+    try {
+      const r = status?.autostart_installed ? await relaunchAutostart() : await installAutostart()
+      toast.success(r.message || '正在切换到提权后台…')
+      if (r.restarting) {
+        const ok = await waitForElevatedReady(15000)
+        await refresh()
+        if (ok) {
+          toast.success('已切换为提权运行，TUN 现已可用')
+        }
+      } else {
+        await refresh()
+      }
+    } catch (e: unknown) {
+      toast.error(apiErrorMessage(e, '提权操作失败'))
+    } finally {
+      setAutostartBusy(false)
+    }
+  }
 
   useEffect(() => {
     try {
@@ -757,6 +807,117 @@ export default function StatusPage() {
 
   return (
     <div className="space-y-4">
+      {(!status.agent_ready || (showElevated && !status.elevated)) && (
+        <section className="border-primary/25 bg-card space-y-3 rounded-xl border p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">快速开始</h2>
+              <p className="text-muted-foreground text-xs">
+                完成以下两步即可开始使用系统代理与 TUN 全局接管
+              </p>
+            </div>
+            <Link
+              to="/settings"
+              className="text-primary text-xs font-medium hover:underline"
+            >
+              高级设置 →
+            </Link>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="border-border bg-muted/20 flex flex-col justify-between gap-2.5 rounded-lg border p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                  <KeyRound className="size-3.5" />
+                  1. 连接配置
+                </span>
+                {status.agent_ready ? (
+                  <Badge variant="success" className="gap-1">
+                    <CheckCircle2 className="size-3" />
+                    已完成
+                  </Badge>
+                ) : (
+                  <Badge variant="warning">待配置</Badge>
+                )}
+              </div>
+              {status.agent_ready ? (
+                <p className="text-muted-foreground text-xs">
+                  {isLocalMode ? '已启用本地配置模式' : '已配置远程连接凭证'}
+                </p>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={onboardToken}
+                    onChange={(e) => setOnboardToken(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        void handleQuickTokenSave()
+                      }
+                    }}
+                    placeholder="粘贴接入 Token"
+                    className="h-8 text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    className="h-8 shrink-0"
+                    onClick={() => void handleQuickTokenSave()}
+                    disabled={!onboardToken.trim() || onboardSaving}
+                  >
+                    {onboardSaving ? <Loader2 className="size-3.5 animate-spin" /> : '保存并连接'}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {showElevated ? (
+              <div className="border-border bg-muted/20 flex flex-col justify-between gap-2.5 rounded-lg border p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                    <Shield className="size-3.5" />
+                    2. 提权与自启（TUN 必需）
+                  </span>
+                  {status.elevated ? (
+                    <Badge variant="success" className="gap-1">
+                      <CheckCircle2 className="size-3" />
+                      已提权
+                    </Badge>
+                  ) : (
+                    <Badge variant="warning">未提权</Badge>
+                  )}
+                </div>
+                {status.elevated ? (
+                  <p className="text-muted-foreground text-xs">
+                    当前以管理员/root 权限运行，可直接开启 TUN
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground text-xs">
+                      {status.autostart_installed
+                        ? '已开启提权自启，需切换至提权实例'
+                        : '一键注册提权自启并自动切换'}
+                    </span>
+                    <Button
+                      size="sm"
+                      className="h-8 shrink-0"
+                      onClick={() => void handleQuickElevate()}
+                      disabled={autostartBusy}
+                    >
+                      {autostartBusy ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : status.autostart_installed ? (
+                        '立即提权重启'
+                      ) : (
+                        '一键开启提权自启'
+                      )}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      )}
+
       {/* Top unified console bar */}
       <section className="border-border bg-card flex flex-col gap-3 rounded-xl border px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-2">

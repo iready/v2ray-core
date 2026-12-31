@@ -41,6 +41,11 @@ func InstallAutoStartWithUAC() error {
 	return nil
 }
 
+// InstallAutoStartKeepCaller Windows 下经 UAC 子进程注册，当前进程自然保留。
+func InstallAutoStartKeepCaller() error {
+	return InstallAutoStartWithUAC()
+}
+
 // UninstallAutoStartWithUAC 未提权时经 UAC 删除计划任务。
 func UninstallAutoStartWithUAC() error {
 	if err := runElevatedWait("-uninstall-autostart"); err != nil {

@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 	"golang.org/x/crypto/pkcs12"
 )
 
@@ -80,6 +81,7 @@ func (m *Manager) ImportCAContent(content, password string) error {
 	if err := os.MkdirAll(CertDir(), 0755); err != nil {
 		return err
 	}
+	rvstore.EnsureUserOwned(CertDir())
 
 	m.mu.Lock()
 	wasRunning := m.running
@@ -91,6 +93,7 @@ func (m *Manager) ImportCAContent(content, password string) error {
 	if err := os.WriteFile(CABundlePath(), bundle, 0600); err != nil {
 		return err
 	}
+	rvstore.EnsureUserOwned(CABundlePath())
 	if err := writeCertOnlyFiles(certBlock.Bytes); err != nil {
 		return err
 	}

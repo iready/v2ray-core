@@ -49,3 +49,4 @@ main/z/wire/certs/client.p12.pass
 *.p12
 /hook-deploy.log
 build/
+.cursor/hooks/

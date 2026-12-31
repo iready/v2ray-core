@@ -149,7 +149,6 @@ export interface ProbeLeg {
 }
 
 export interface PlatformFeatures {
-  privileged_helper?: boolean
   elevated_auth?: boolean
   login_autostart?: boolean
 }
@@ -357,14 +356,6 @@ export async function enableTun(): Promise<TunStatus> {
 export async function disableTun(): Promise<TunStatus> {
   const { data } = await api.post<TunStatus>('/tun/disable', null, { timeout: tunApplyTimeout })
   return data
-}
-
-export async function installTunHelper(): Promise<void> {
-  await api.post('/tun/install-helper')
-}
-
-export async function uninstallTunHelper(): Promise<void> {
-  await api.post('/tun/uninstall-helper')
 }
 
 export interface TunProfile {
@@ -821,7 +812,22 @@ export async function runDiagnose(): Promise<DiagnoseReport> {
 export interface AutostartStatus {
   elevated: boolean
   installed: boolean
+  restarting?: boolean
   message?: string
+}
+
+export async function waitForElevatedReady(timeoutMs = 15000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 600))
+    try {
+      const s = await fetchStatus()
+      if (s.elevated) return true
+    } catch {
+      // 切换实例期间连接短暂中断属于正常现象
+    }
+  }
+  return false
 }
 
 export async function fetchAutostart(): Promise<AutostartStatus> {

@@ -74,18 +74,13 @@ func collectPlatformTunDiag(tunIPv4 string, snap *TunDiagSnapshot) {
 		port53       []port53Entry
 	)
 
-	wg.Add(6)
-	go func() {
-		defer wg.Done()
-		c := NewHelperClient()
-		if err := c.Ping(); err != nil {
-			helperStatus = "未就绪: " + err.Error()
-		} else if up, ifn, serr := c.Status(); serr == nil {
-			helperStatus = fmt.Sprintf("在线 (up=%v ifname=%q)", up, ifn)
-		} else {
-			helperStatus = "在线 (status error: " + serr.Error() + ")"
-		}
-	}()
+	wg.Add(5)
+	st := Default().Status()
+	if st.HelperInstalled {
+		helperStatus = fmt.Sprintf("已提权 (root, up=%v ifname=%q)", st.Enabled, st.IfName)
+	} else {
+		helperStatus = "未提权（需以 root LaunchDaemon 运行）"
+	}
 	go func() {
 		defer wg.Done()
 		if out, err := runDiagCmd(2*time.Second, "/usr/sbin/scutil", "--dns"); err == nil {

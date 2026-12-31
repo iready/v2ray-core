@@ -9,11 +9,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 )
 
+const systemKeychainPath = "/Library/Keychains/System.keychain"
+
 func loginKeychainPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	home := rvstore.UserHomeDir()
+	if home == "" {
 		return "login.keychain-db"
 	}
 	return filepath.Join(home, "Library", "Keychains", "login.keychain-db")
@@ -22,6 +26,23 @@ func loginKeychainPath() string {
 func checkCATrust(rootCert *x509.Certificate, sha1Hex, cerPath string) (installed bool, store string, canAuto bool, detail string) {
 	cn := strings.TrimSpace(rootCert.Subject.CommonName)
 	keychain := loginKeychainPath()
+
+	if os.Geteuid() == 0 {
+		sysArgs := []string{"find-certificate", "-a", "-Z"}
+		if cn != "" {
+			sysArgs = append(sysArgs, "-c", cn)
+		}
+		sysArgs = append(sysArgs, systemKeychainPath)
+		if out, err := exec.Command("security", sysArgs...).CombinedOutput(); err == nil && strings.Contains(strings.ToUpper(string(out)), sha1Hex) {
+			if cerPath != "" {
+				if verr := exec.Command("security", "verify-cert", "-c", cerPath).Run(); verr == nil {
+					return true, "System.keychain", true, "已信任（macOS 系统钥匙串受信任根证书）"
+				}
+			} else {
+				return true, "System.keychain", true, "已导入系统钥匙串"
+			}
+		}
+	}
 
 	args := []string{"find-certificate", "-a", "-Z"}
 	if cn != "" {
@@ -42,6 +63,17 @@ func checkCATrust(rootCert *x509.Certificate, sha1Hex, cerPath string) (installe
 }
 
 func installCATrust(cerPath string) error {
+	if os.Geteuid() == 0 {
+		out, err := exec.Command("security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", systemKeychainPath, cerPath).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return fmt.Errorf("macOS 系统钥匙串安装根证书失败: %s", msg)
+		}
+		return nil
+	}
 	keychain := loginKeychainPath()
 	out, err := exec.Command("security", "add-trusted-cert", "-r", "trustRoot", "-k", keychain, cerPath).CombinedOutput()
 	if err != nil {
@@ -55,6 +87,19 @@ func installCATrust(cerPath string) error {
 }
 
 func uninstallCATrust(sha1Hex string) error {
+	if os.Geteuid() == 0 {
+		if out, err := exec.Command("security", "delete-certificate", "-Z", sha1Hex, systemKeychainPath).CombinedOutput(); err == nil {
+			return nil
+		} else if _, errLogin := exec.Command("security", "delete-certificate", "-Z", sha1Hex, loginKeychainPath()).CombinedOutput(); errLogin == nil {
+			return nil
+		} else {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return fmt.Errorf("macOS 系统钥匙串卸载根证书失败: %s", msg)
+		}
+	}
 	keychain := loginKeychainPath()
 	out, err := exec.Command("security", "delete-certificate", "-Z", sha1Hex, keychain).CombinedOutput()
 	if err != nil {

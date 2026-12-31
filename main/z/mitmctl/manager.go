@@ -267,11 +267,18 @@ func writeCertOnlyFiles(certDER []byte) error {
 	if _, err := x509.ParseCertificate(certDER); err != nil {
 		return fmt.Errorf("证书 DER 无效: %w", err)
 	}
+	rvstore.EnsureUserOwned(CertDir())
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	if err := os.WriteFile(CACertPath(), pemBytes, 0644); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(CertDir(), caCertCER), certDER, 0644)
+	rvstore.EnsureUserOwned(CACertPath())
+	cerPath := filepath.Join(CertDir(), caCertCER)
+	if err := os.WriteFile(cerPath, certDER, 0644); err != nil {
+		return err
+	}
+	rvstore.EnsureUserOwned(cerPath)
+	return nil
 }
 
 // syncDeviceCAFiles 把当前磁盘 CA 洗成无 bag 头的 PEM + 真 DER .cer。

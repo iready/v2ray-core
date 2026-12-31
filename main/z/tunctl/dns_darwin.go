@@ -1,14 +1,33 @@
 //go:build darwin
 
-package helper
+package tunctl
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 )
+
+const (
+	darwinNetworkSetupTimeout = 5 * time.Second
+	darwinDNSFlushTimeout     = 2 * time.Second
+)
+
+func runNetworkSetupOutput(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinNetworkSetupTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "/usr/sbin/networksetup", args...).Output()
+}
+
+func runNetworkSetupCombined(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinNetworkSetupTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "/usr/sbin/networksetup", args...).CombinedOutput()
+}
 
 type dnsSnapshot struct {
 	service string
@@ -17,7 +36,7 @@ type dnsSnapshot struct {
 }
 
 func listDarwinNetworkServices() ([]string, error) {
-	out, err := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output()
+	out, err := runNetworkSetupOutput("-listallnetworkservices")
 	if err != nil {
 		return nil, fmt.Errorf("list network services: %w", err)
 	}
@@ -36,7 +55,7 @@ func listDarwinNetworkServices() ([]string, error) {
 }
 
 func getDarwinDNSServers(service string) (servers []string, dhcp bool, err error) {
-	out, err := exec.Command("/usr/sbin/networksetup", "-getdnsservers", service).Output()
+	out, err := runNetworkSetupOutput("-getdnsservers", service)
 	if err != nil {
 		return nil, false, err
 	}
@@ -64,7 +83,7 @@ func setDarwinDNSServers(service string, servers ...string) error {
 	} else {
 		args = append(args, servers...)
 	}
-	out, err := exec.Command("/usr/sbin/networksetup", args...).CombinedOutput()
+	out, err := runNetworkSetupCombined(args...)
 	if err != nil {
 		return fmt.Errorf("setdnsservers %s: %w (%s)", service, err, strings.TrimSpace(string(out)))
 	}
@@ -137,8 +156,10 @@ func isStaleTUNDNS(servers []string, tunIP string) bool {
 }
 
 func flushDarwinDNSCache() {
-	_ = exec.Command("/usr/bin/dscacheutil", "-flushcache").Run()
-	_ = exec.Command("/usr/bin/killall", "-HUP", "mDNSResponder").Run()
+	ctx, cancel := context.WithTimeout(context.Background(), darwinDNSFlushTimeout)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "/usr/bin/dscacheutil", "-flushcache").Run()
+	_ = exec.CommandContext(ctx, "/usr/bin/killall", "-HUP", "mDNSResponder").Run()
 }
 
 // ensureDarwinSystemDNS 检查已启用网络服务的 DNS 是否仍指向 addr；若被外部 VPN 断开时清空或覆盖，则补设且不改动原始 dnsSnapshots。

@@ -73,8 +73,6 @@ func NewRouter(h *Handler, buildFS embed.FS, indexPage []byte) *gin.Engine {
 	api.POST("/faults/clear", h.PostFaultClear)
 	api.POST("/tun/enable", h.PostTunEnable)
 	api.POST("/tun/disable", h.PostTunDisable)
-	api.POST("/tun/install-helper", h.PostTunInstallHelper)
-	api.POST("/tun/uninstall-helper", h.PostTunUninstallHelper)
 	api.GET("/autostart", h.GetAutostart)
 	api.POST("/autostart/install", h.PostAutostartInstall)
 	api.POST("/autostart/uninstall", h.PostAutostartUninstall)

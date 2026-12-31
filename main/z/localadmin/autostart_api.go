@@ -2,6 +2,7 @@ package localadmin
 
 import (
 	"net/http"
+	goruntime "runtime"
 
 	"github.com/gin-gonic/gin"
 	"github.com/v2fly/v2ray-core/v5/main/z/regService"
@@ -9,9 +10,10 @@ import (
 )
 
 type AutostartStatus struct {
-	Elevated  bool   `json:"elevated"`
-	Installed bool   `json:"installed"`
-	Message   string `json:"message,omitempty"`
+	Elevated   bool   `json:"elevated"`
+	Installed  bool   `json:"installed"`
+	Restarting bool   `json:"restarting,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 func (h *Handler) GetAutostart(c *gin.Context) {
@@ -22,18 +24,41 @@ func (h *Handler) GetAutostart(c *gin.Context) {
 }
 
 func (h *Handler) PostAutostartInstall(c *gin.Context) {
-	var err error
 	if tunctl.IsElevated() {
-		err = regService.InstallAutoStart()
-	} else {
-		err = regService.InstallAutoStartWithUAC()
+		if err := regService.InstallAutoStart(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, AutostartStatus{
+			Elevated:  true,
+			Installed: true,
+			Message:   "已开启登录提权自启",
+		})
+		return
 	}
-	if err != nil {
+	if goruntime.GOOS != "windows" {
+		if err := regService.InstallAutoStartKeepCaller(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		restarting := h.hooks.RequestShutdown != nil
+		c.JSON(http.StatusOK, AutostartStatus{
+			Elevated:   false,
+			Installed:  true,
+			Restarting: restarting,
+			Message:    "已开启登录提权自启，正在自动切换到后台提权实例…",
+		})
+		if restarting {
+			h.requestExit("admin_elevate_restart")
+		}
+		return
+	}
+	if err := regService.InstallAutoStartWithUAC(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, AutostartStatus{
-		Elevated:  tunctl.IsElevated(),
+		Elevated:  false,
 		Installed: true,
 		Message:   "已开启登录提权自启；未提权时可点「立即提权重启」",
 	})
@@ -79,9 +104,10 @@ func (h *Handler) PostAutostartRelaunch(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, AutostartStatus{
-		Elevated:  false,
-		Installed: true,
-		Message:   "正在提权重启，本窗口即将关闭",
+		Elevated:   false,
+		Installed:  true,
+		Restarting: true,
+		Message:    "正在提权重启，本窗口即将关闭",
 	})
 	h.requestExit("admin_elevate_restart")
 }

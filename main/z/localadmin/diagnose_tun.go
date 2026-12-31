@@ -263,7 +263,7 @@ func checkOSDNSTakeover(snap StatusSnapshot, osDiag tunctl.TunDiagSnapshot) Diag
 	}
 	var details []string
 	if osDiag.HelperStatus != "" {
-		details = append(details, "helper: "+osDiag.HelperStatus)
+		details = append(details, "权限: "+osDiag.HelperStatus)
 	}
 	details = append(details, osDiag.OSDNSTakeover...)
 	ch.Details = details
@@ -302,7 +302,7 @@ func checkOSDNSTakeover(snap StatusSnapshot, osDiag tunctl.TunDiagSnapshot) Diag
 		ch.OK = true
 		ch.Level = "warn"
 		ch.Detail = "系统 DNS 未指向 127.0.0.1 或 TUN 地址"
-		ch.Hint = "检查 macOS Helper 状态或 /etc/resolv.conf"
+		ch.Hint = "检查提权自启状态（root LaunchDaemon）或 /etc/resolv.conf"
 		return ch
 	}
 	ch.OK = true

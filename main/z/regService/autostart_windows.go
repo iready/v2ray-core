@@ -105,6 +105,13 @@ func InstallAutoStart() error {
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if stable, relErr := ensureStableAutoStartExecutable(exe, home); relErr != nil {
+			return fmt.Errorf("relocate executable: %w", relErr)
+		} else {
+			exe = stable
+		}
+	}
 	xmlBody, err := buildAutoStartTaskXML(exe)
 	if err != nil {
 		return err

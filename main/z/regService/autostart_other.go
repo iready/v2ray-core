@@ -8,6 +8,10 @@ func InstallAutoStart() error {
 	return fmt.Errorf("login autostart is only supported on macOS/Windows")
 }
 
+func InstallAutoStartKeepCaller() error {
+	return InstallAutoStart()
+}
+
 func UninstallAutoStart() error {
 	return fmt.Errorf("login autostart is only supported on macOS/Windows")
 }

@@ -6,7 +6,9 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/crypto/pkcs12"
@@ -123,6 +125,19 @@ func resolveFilePath(path string) string {
 	path = filepath.Clean(path)
 	if filepath.IsAbs(path) {
 		return path
+	}
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		if uName := strings.TrimSpace(os.Getenv("ROCKET_USER")); uName != "" {
+			if u, err := user.Lookup(uName); err == nil && strings.TrimSpace(u.HomeDir) != "" {
+				return filepath.Join(u.HomeDir, path)
+			}
+		}
+		if dataDir := strings.TrimSpace(os.Getenv("ROCKET_DATA_DIR")); dataDir != "" {
+			clean := filepath.Clean(dataDir)
+			if filepath.Base(clean) == ".rv" {
+				return filepath.Join(filepath.Dir(clean), path)
+			}
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

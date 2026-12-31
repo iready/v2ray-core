@@ -215,7 +215,7 @@ func reconcileGateway(gen uint64) {
 	}
 	gwWatchMu.Unlock()
 	if changed {
-		if err := defaultManager.client.RefreshBypass(); err != nil {
+		if err := defaultManager.RefreshBypass(); err != nil {
 			gwWatchMu.Lock()
 			if gwApplied == key {
 				gwApplied = prev
@@ -234,7 +234,7 @@ func reconcileGateway(gen uint64) {
 		log.Printf("绕行改到 %s", key)
 	} else {
 		// 网关未变时也补装可能被外部 VPN（如 OpenVPN 断开）删除的绕行条目。
-		if err := defaultManager.client.RefreshBypass(); err != nil {
+		if err := defaultManager.RefreshBypass(); err != nil {
 			log.Printf("ensure bypass routes: %v", err)
 		}
 	}

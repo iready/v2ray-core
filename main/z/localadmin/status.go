@@ -87,9 +87,8 @@ type StatusSnapshot struct {
 
 // PlatformFeatures 管理后台按本机系统展示的能力开关。
 type PlatformFeatures struct {
-	PrivilegedHelper bool `json:"privileged_helper"` // macOS Privileged Helper
-	ElevatedAuth     bool `json:"elevated_auth"`     // Windows 管理员 / UAC 提权自启
-	LoginAutostart   bool `json:"login_autostart"`   // 登录自启（Win 计划任务 / Mac LaunchAgent）
+	ElevatedAuth   bool `json:"elevated_auth"`   // 管理员 / 提权自启（Win 计划任务 / Mac LaunchDaemon）
+	LoginAutostart bool `json:"login_autostart"` // 登录自启
 }
 
 func serverHealthy(srv *rocket.ServerInstance) bool {
@@ -126,10 +125,8 @@ func buildServerStatuses(rs *rocket.RS) []ServerInstanceStatus {
 
 func platformFeatures() PlatformFeatures {
 	switch runtime.GOOS {
-	case "windows":
+	case "windows", "darwin":
 		return PlatformFeatures{ElevatedAuth: true, LoginAutostart: true}
-	case "darwin":
-		return PlatformFeatures{PrivilegedHelper: true, LoginAutostart: true}
 	default:
 		return PlatformFeatures{}
 	}

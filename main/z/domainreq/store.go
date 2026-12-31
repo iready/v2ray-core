@@ -265,9 +265,11 @@ func loadLocked() (*fileDoc, error) {
 }
 
 func saveLocked(doc *fileDoc) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	rvstore.EnsureUserOwned(dir)
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -276,7 +278,11 @@ func saveLocked(doc *fileDoc) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	rvstore.EnsureUserOwned(path)
+	return nil
 }
 
 func bytesTrimSpace(b []byte) []byte {

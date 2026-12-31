@@ -3,88 +3,97 @@
 package regService
 
 import (
+	"bytes"
+	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/v2fly/v2ray-core/v5/main/z/rvstore"
 )
 
-func launchAgentLabel(execPath string) string {
+const (
+	launchDaemonDir        = "/Library/LaunchDaemons"
+	launchctlTimeout       = 10 * time.Second
+	launchctlProbeTimeout  = 3 * time.Second
+	launchctlBootoutWait   = 5 * time.Second
+	launchctlBootstrapWait = 500 * time.Millisecond
+	autostartCacheTTL      = 10 * time.Second
+)
+
+var autostartCache struct {
+	mu      sync.Mutex
+	checked time.Time
+	value   bool
+}
+
+func invalidateAutostartCache() {
+	autostartCache.mu.Lock()
+	autostartCache.checked = time.Time{}
+	autostartCache.mu.Unlock()
+}
+
+func launchctlRun(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
+}
+
+func resolveSelfExecutable() (string, error) {
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		return filepath.Abs(exe)
+	}
+	return filepath.Abs(os.Args[0])
+}
+
+func launchDaemonLabel(execPath string) string {
 	return launchAgentLabelPrefix + filepath.Base(execPath)
 }
 
-func launchAgentPlistPath(homeDir, execPath string) string {
-	return filepath.Join(homeDir, "Library", "LaunchAgents", filepath.Base(execPath)+".plist")
+func launchDaemonPlistPath(execPath string) string {
+	return filepath.Join(launchDaemonDir, launchDaemonLabel(execPath)+".plist")
 }
 
-func launchAgentDomain() string {
-	gui, err := darwinGUIUserForLaunchAgent()
-	if err != nil {
-		return "gui/" + strconv.Itoa(os.Getuid())
+func xmlEscapeString(s string) (string, error) {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return "", err
 	}
-	return gui.domain
+	return buf.String(), nil
 }
 
-type darwinGUIUser struct {
-	home   string
-	uid    int
-	domain string
-}
-
-// darwinGUIUserForLaunchAgent 登录自启必须进当前图形用户 gui/UID；sudo 下用 SUDO_USER/SUDO_UID。
-func darwinGUIUserForLaunchAgent() (darwinGUIUser, error) {
-	uid := os.Getuid()
-	home, err := os.UserHomeDir()
+func buildLaunchDaemonPlist(label, execPath, workDir, baseName, dataDir, loginUser string, uid, gid int) (string, error) {
+	xLabel, err := xmlEscapeString(label)
 	if err != nil {
-		return darwinGUIUser{}, fmt.Errorf("home dir: %w", err)
+		return "", fmt.Errorf("escape label: %w", err)
 	}
-	if os.Geteuid() == 0 {
-		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" {
-			if u, lookupErr := user.Lookup(sudoUser); lookupErr == nil {
-				home = u.HomeDir
-				if id, convErr := strconv.Atoi(u.Uid); convErr == nil && id > 0 {
-					uid = id
-				}
-			}
-		}
-		if sudoUID := strings.TrimSpace(os.Getenv("SUDO_UID")); sudoUID != "" {
-			if id, convErr := strconv.Atoi(sudoUID); convErr == nil && id > 0 {
-				uid = id
-			}
-		}
-		if uid == 0 {
-			return darwinGUIUser{}, fmt.Errorf("LaunchAgent 不能注册到 root；请用登录用户执行，或 sudo 时保留 SUDO_USER")
-		}
-	}
-	return darwinGUIUser{home: home, uid: uid, domain: "gui/" + strconv.Itoa(uid)}, nil
-}
-
-// InstallAutoStart 注册当前可执行文件为登录自启（LaunchAgent）。
-func InstallAutoStart() error {
-	execPath, err := filepath.Abs(os.Args[0])
+	xExec, err := xmlEscapeString(execPath)
 	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
+		return "", fmt.Errorf("escape execPath: %w", err)
 	}
-	gui, err := darwinGUIUserForLaunchAgent()
+	xWorkDir, err := xmlEscapeString(workDir)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("escape workDir: %w", err)
 	}
-	homeDir := gui.home
-	launchAgentsDir := filepath.Join(homeDir, "Library", "LaunchAgents")
-	if err := os.MkdirAll(launchAgentsDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir LaunchAgents: %w", err)
+	xBase, err := xmlEscapeString(baseName)
+	if err != nil {
+		return "", fmt.Errorf("escape baseName: %w", err)
 	}
-
-	baseName := filepath.Base(execPath)
-	label := launchAgentLabel(execPath)
-	targetFile := launchAgentPlistPath(homeDir, execPath)
-	workDir := filepath.Dir(execPath)
-
-	plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	xDataDir, err := xmlEscapeString(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("escape dataDir: %w", err)
+	}
+	xUser, err := xmlEscapeString(loginUser)
+	if err != nil {
+		return "", fmt.Errorf("escape loginUser: %w", err)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -97,13 +106,16 @@ func InstallAutoStart() error {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>ThrottleInterval</key>
-    <integer>10</integer>
+    <integer>3</integer>
     <key>WorkingDirectory</key>
     <string>%s</string>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
     <key>StandardErrorPath</key>
     <string>/tmp/%s.err</string>
     <key>StandardOutPath</key>
@@ -111,87 +123,382 @@ func InstallAutoStart() error {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>ROCKET_DATA_DIR</key>
+        <string>%s</string>
+        <key>ROCKET_USER</key>
+        <string>%s</string>
+        <key>ROCKET_UID</key>
+        <string>%d</string>
+        <key>ROCKET_GID</key>
+        <string>%d</string>
     </dict>
 </dict>
-</plist>`, label, execPath, workDir, baseName, baseName)
+</plist>
+`, xLabel, xExec, xWorkDir, xBase, xBase, xDataDir, xUser, uid, gid), nil
+}
 
-	newPlist := []byte(plistContent)
-	domain := gui.domain
-	service := domain + "/" + label
-	if old, err := os.ReadFile(targetFile); err == nil && string(old) == string(newPlist) {
-		if _, err := exec.Command("launchctl", "print", service).CombinedOutput(); err == nil {
+func privilegedHookScript(execPath string) string {
+	try := filepath.Join(filepath.Dir(execPath), "..", ".cursor", "hooks", "helper-privileged.sh")
+	abs, err := filepath.Abs(try)
+	if err != nil {
+		return ""
+	}
+	if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+		return abs
+	}
+	return ""
+}
+
+func escapeAppleScript(shell string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(shell)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func runPrivilegedDarwinAction(execPath string, hookArgs []string, fallbackShell string) error {
+	if script := privilegedHookScript(execPath); script != "" {
+		args := append([]string{"-n", script}, hookArgs...)
+		if out, err := exec.Command("sudo", args...).CombinedOutput(); err == nil {
 			return nil
+		} else if _, statErr := os.Stat(script); statErr == nil {
+			_ = out
 		}
 	}
-
-	if err := os.WriteFile(targetFile, newPlist, 0o644); err != nil {
-		if pe, ok := err.(*os.PathError); ok && os.IsPermission(pe.Err) {
-			return fmt.Errorf("write plist: %w（若曾用 sudo 注册自启，先执行: sudo chown %s %q，或 sudo rm %q 后再试 -install-autostart）", err, os.Getenv("USER"), targetFile, targetFile)
-		}
-		return fmt.Errorf("write plist: %w", err)
+	if out, err := exec.Command("sudo", "-n", "sh", "-c", fallbackShell).CombinedOutput(); err == nil {
+		_ = out
+		return nil
 	}
+	as := fmt.Sprintf(`do shell script "%s" with administrator privileges`, escapeAppleScript(fallbackShell))
+	if out, err := exec.Command("osascript", "-e", as).CombinedOutput(); err != nil {
+		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
 
-	_ = exec.Command("launchctl", "bootout", service).Run()
-	_ = exec.Command("launchctl", "bootout", domain, targetFile).Run()
-	time.Sleep(300 * time.Millisecond)
+func waitLaunchDaemonBootout(service string, maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if _, err := launchctlRun(launchctlProbeTimeout, "print", service); err != nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
 
-	if out, err := exec.Command("launchctl", "bootstrap", domain, targetFile).CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if !strings.Contains(msg, "already bootstrapped") {
-			if _, printErr := exec.Command("launchctl", "print", service).CombinedOutput(); printErr != nil {
-				return fmt.Errorf("launchctl bootstrap: %w (%s)", err, msg)
+func writePlistAtomic(targetFile string, data []byte) error {
+	dir := filepath.Dir(targetFile)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(targetFile)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetFile); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func cleanupLegacyUserAgentAndHelper(uid int, homeDir, label string) {
+	if uid > 0 {
+		_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d/%s", uid, label))
+		if homeDir != "" {
+			agentPlist := filepath.Join(homeDir, "Library", "LaunchAgents", "rocket.plist")
+			_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d", uid), agentPlist)
+			_ = os.Remove(agentPlist)
+		}
+	}
+	_, _ = launchctlRun(launchctlProbeTimeout, "bootout", "system/com.v2ray.helper")
+	_, _ = launchctlRun(launchctlProbeTimeout, "bootout", "system", "/Library/LaunchDaemons/com.v2ray.helper.plist")
+	_, _ = launchctlRun(launchctlProbeTimeout, "disable", "system/com.v2ray.helper")
+	for _, p := range []string{
+		"/Library/LaunchDaemons/com.v2ray.helper.plist",
+		"/Library/PrivilegedHelperTools/com.v2ray.helper",
+		"/var/run/com.v2ray.helper.sock",
+		"/var/run/com.v2ray.helper.uid",
+		"/var/db/com.v2ray.helper.uid",
+		"/var/log/com.v2ray.helper.log",
+		"/var/log/com.v2ray.helper.err.log",
+	} {
+		_ = os.Remove(p)
+	}
+}
+
+// InstallAutoStart 注册当前可执行文件为系统级提权登录自启（LaunchDaemon，无需独立 Helper）。
+func InstallAutoStart() error {
+	return installAutoStart(false)
+}
+
+// InstallAutoStartKeepCaller 与 InstallAutoStart 相同，但在停止残留普通进程时跳过当前调用进程，
+// 以便 Web UI 返回 HTTP 200 后由调用方自行平滑退出并交给 LaunchDaemon 接管。
+func InstallAutoStartKeepCaller() error {
+	return installAutoStart(true)
+}
+
+func installAutoStart(keepCaller bool) error {
+	execPath, err := resolveSelfExecutable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	loginUser, loginHome, uid, gid, _ := rvstore.LoginUserInfo()
+	stablePath, err := ensureStableAutoStartExecutable(execPath, loginHome)
+	if err != nil {
+		return fmt.Errorf("relocate executable: %w", err)
+	}
+	if stablePath != execPath && os.Geteuid() == 0 && uid > 0 {
+		_ = os.Chown(filepath.Join(loginHome, ".rv"), uid, gid)
+		_ = os.Chown(filepath.Dir(stablePath), uid, gid)
+		_ = os.Chown(stablePath, uid, gid)
+	}
+	execPath = stablePath
+	dataDir := rvstore.ConfigDir()
+	baseName := filepath.Base(execPath)
+	label := launchDaemonLabel(execPath)
+	targetFile := launchDaemonPlistPath(execPath)
+	workDir := filepath.Dir(execPath)
+
+	plistContent, err := buildLaunchDaemonPlist(label, execPath, workDir, baseName, dataDir, loginUser, uid, gid)
+	if err != nil {
+		return fmt.Errorf("build plist: %w", err)
+	}
+	newPlist := []byte(plistContent)
+	service := "system/" + label
+
+	if ManagedByLaunchAgent() && os.Geteuid() == 0 {
+		if old, err := os.ReadFile(targetFile); err == nil && string(old) == string(newPlist) {
+			if _, err := launchctlRun(launchctlProbeTimeout, "print", service); err == nil {
+				return nil
 			}
 		}
 	}
-	_ = exec.Command("launchctl", "enable", service).Run()
-	if out, err := exec.Command("launchctl", "kickstart", service).CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if !strings.Contains(msg, "already running") {
-			return fmt.Errorf("launchctl kickstart: %w (%s)", err, msg)
+
+	if os.Geteuid() == 0 {
+		cleanupLegacyUserAgentAndHelper(uid, loginHome, label)
+		_, _ = launchctlRun(launchctlTimeout, "bootout", service)
+		_, _ = launchctlRun(launchctlTimeout, "bootout", "system", targetFile)
+		waitLaunchDaemonBootout(service, launchctlBootoutWait)
+
+		if err := os.MkdirAll(launchDaemonDir, 0o755); err != nil {
+			return fmt.Errorf("mkdir LaunchDaemons: %w", err)
 		}
+		if err := writePlistAtomic(targetFile, newPlist); err != nil {
+			return fmt.Errorf("write plist: %w", err)
+		}
+		_ = os.Chown(targetFile, 0, 0)
+
+		var bootstrapErr error
+		var bootstrapMsg string
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(launchctlBootstrapWait)
+			}
+			out, err := launchctlRun(launchctlTimeout, "bootstrap", "system", targetFile)
+			if err == nil {
+				bootstrapErr = nil
+				break
+			}
+			msg := strings.TrimSpace(string(out))
+			if strings.Contains(msg, "already bootstrapped") {
+				bootstrapErr = nil
+				break
+			}
+			if _, printErr := launchctlRun(launchctlProbeTimeout, "print", service); printErr == nil {
+				bootstrapErr = nil
+				break
+			}
+			bootstrapErr = err
+			bootstrapMsg = msg
+		}
+		if bootstrapErr != nil {
+			return fmt.Errorf("launchctl bootstrap: %w (%s)", bootstrapErr, bootstrapMsg)
+		}
+		_, _ = launchctlRun(launchctlTimeout, "enable", service)
+		if out, err := launchctlRun(launchctlTimeout, "kickstart", service); err != nil {
+			msg := strings.TrimSpace(string(out))
+			if !strings.Contains(msg, "already running") {
+				return fmt.Errorf("launchctl kickstart: %w (%s)", err, msg)
+			}
+		}
+		invalidateAutostartCache()
+		return nil
 	}
+
+	tmp, err := os.CreateTemp("", "rocket-daemon-*.plist")
+	if err != nil {
+		return fmt.Errorf("create temp plist: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(newPlist); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	uidStr := strconv.Itoa(uid)
+	skipPID := ""
+	killLoop := "pids=$(pgrep -x rocket 2>/dev/null || true); if [ -n \"$pids\" ]; then for p in $pids; do kill -TERM \"$p\" 2>/dev/null || true; done; for i in $(seq 1 15); do alive=0; for p in $pids; do kill -0 \"$p\" 2>/dev/null && alive=1 && break; done; [ $alive -eq 0 ] && break; sleep 1; done; for p in $pids; do kill -KILL \"$p\" 2>/dev/null || true; done; fi"
+	if keepCaller {
+		skipPID = strconv.Itoa(os.Getpid())
+		killLoop = fmt.Sprintf("pids=$(pgrep -x rocket 2>/dev/null || true); if [ -n \"$pids\" ]; then targets=\"\"; for p in $pids; do [ \"$p\" = %s ] && continue; targets=\"$targets $p\"; kill -TERM \"$p\" 2>/dev/null || true; done; if [ -n \"$(echo $targets)\" ]; then for i in $(seq 1 15); do alive=0; for p in $targets; do kill -0 \"$p\" 2>/dev/null && alive=1 && break; done; [ $alive -eq 0 ] && break; sleep 1; done; for p in $targets; do kill -KILL \"$p\" 2>/dev/null || true; done; fi; fi", skipPID)
+	}
+	fallbackShell := strings.Join([]string{
+		"set -e",
+		fmt.Sprintf("launchctl bootout gui/%s/%s 2>/dev/null || true", uidStr, label),
+		fmt.Sprintf("rm -f %s", shellQuote(filepath.Join(loginHome, "Library", "LaunchAgents", "rocket.plist"))),
+		"launchctl bootout system/com.v2ray.helper 2>/dev/null || true",
+		"rm -f /Library/LaunchDaemons/com.v2ray.helper.plist /Library/PrivilegedHelperTools/com.v2ray.helper /var/run/com.v2ray.helper.sock /var/run/com.v2ray.helper.uid /var/db/com.v2ray.helper.uid /var/log/com.v2ray.helper.log /var/log/com.v2ray.helper.err.log",
+		fmt.Sprintf("launchctl bootout %s 2>/dev/null || true", service),
+		fmt.Sprintf("launchctl bootout system %s 2>/dev/null || true", shellQuote(targetFile)),
+		fmt.Sprintf("for i in $(seq 1 25); do launchctl print %s >/dev/null 2>&1 || break; sleep 0.2; done", service),
+		killLoop,
+		"mkdir -p /Library/LaunchDaemons",
+		fmt.Sprintf("install -o root -g wheel -m 0644 %s %s", shellQuote(tmpPath), shellQuote(targetFile)),
+		fmt.Sprintf("for i in 1 2 3; do launchctl bootstrap system %s >/dev/null 2>&1 && break; launchctl print %s >/dev/null 2>&1 && break; sleep 0.5; done; launchctl print %s >/dev/null 2>&1 || launchctl bootstrap system %s", shellQuote(targetFile), service, service, shellQuote(targetFile)),
+		fmt.Sprintf("launchctl enable %s 2>/dev/null || true", service),
+		fmt.Sprintf("launchctl kickstart %s 2>/dev/null || true", service),
+	}, "; ")
+
+	hookArgs := []string{"install-daemon", tmpPath, label, uidStr, loginHome}
+	if skipPID != "" {
+		hookArgs = append(hookArgs, skipPID)
+	}
+	if err := runPrivilegedDarwinAction(
+		execPath,
+		hookArgs,
+		fallbackShell,
+	); err != nil {
+		return fmt.Errorf("install LaunchDaemon: %w", err)
+	}
+	invalidateAutostartCache()
 	return nil
 }
 
-// UninstallAutoStart 取消登录自启并删除 plist。
+// UninstallAutoStart 取消系统级提权登录自启并删除 plist。
 func UninstallAutoStart() error {
-	execPath, err := filepath.Abs(os.Args[0])
+	execPath, err := resolveSelfExecutable()
 	if err != nil {
 		return err
 	}
-	gui, err := darwinGUIUserForLaunchAgent()
-	if err != nil {
-		return err
+	_, loginHome, uid, _, _ := rvstore.LoginUserInfo()
+	label := launchDaemonLabel(execPath)
+	targetFile := launchDaemonPlistPath(execPath)
+	service := "system/" + label
+
+	if os.Geteuid() == 0 {
+		_, _ = launchctlRun(launchctlTimeout, "bootout", service)
+		_, _ = launchctlRun(launchctlTimeout, "bootout", "system", targetFile)
+		waitLaunchDaemonBootout(service, launchctlBootoutWait)
+		_, _ = launchctlRun(launchctlTimeout, "disable", service)
+		_ = os.Remove(targetFile)
+		if uid > 0 && loginHome != "" {
+			agentPlist := filepath.Join(loginHome, "Library", "LaunchAgents", "rocket.plist")
+			_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d/%s", uid, label))
+			_ = os.Remove(agentPlist)
+		}
+		invalidateAutostartCache()
+		return nil
 	}
-	label := launchAgentLabel(execPath)
-	targetFile := launchAgentPlistPath(gui.home, execPath)
-	domain := gui.domain
-	service := domain + "/" + label
-	_ = exec.Command("launchctl", "bootout", service).Run()
-	_ = exec.Command("launchctl", "bootout", domain, targetFile).Run()
-	_ = exec.Command("launchctl", "disable", service).Run()
-	_ = os.Remove(targetFile)
-	return nil
+
+	uidStr := strconv.Itoa(uid)
+	fallbackShell := strings.Join([]string{
+		fmt.Sprintf("launchctl bootout %s 2>/dev/null || true", service),
+		fmt.Sprintf("launchctl bootout system %s 2>/dev/null || true", shellQuote(targetFile)),
+		fmt.Sprintf("launchctl disable %s 2>/dev/null || true", service),
+		fmt.Sprintf("rm -f %s", shellQuote(targetFile)),
+		fmt.Sprintf("launchctl bootout gui/%s/%s 2>/dev/null || true", uidStr, label),
+		fmt.Sprintf("rm -f %s", shellQuote(filepath.Join(loginHome, "Library", "LaunchAgents", "rocket.plist"))),
+	}, "; ")
+
+	err = runPrivilegedDarwinAction(
+		execPath,
+		[]string{"uninstall-daemon", label, uidStr, loginHome},
+		fallbackShell,
+	)
+	invalidateAutostartCache()
+	return err
 }
 
-// AutoStartInstalled 当前可执行文件是否已注册登录自启。
+// AutoStartInstalled 当前可执行文件是否已注册系统级 LaunchDaemon。
 func AutoStartInstalled() bool {
-	execPath, err := filepath.Abs(os.Args[0])
+	execPath, err := resolveSelfExecutable()
 	if err != nil {
 		return false
 	}
-	gui, err := darwinGUIUserForLaunchAgent()
-	if err != nil {
+	if _, err := os.Stat(launchDaemonPlistPath(execPath)); err != nil {
 		return false
 	}
-	if _, err := os.Stat(launchAgentPlistPath(gui.home, execPath)); err != nil {
-		return false
+	if os.Geteuid() == 0 && ManagedByLaunchAgent() {
+		return true
 	}
-	label := launchAgentLabel(execPath)
-	_, err = exec.Command("launchctl", "print", gui.domain+"/"+label).CombinedOutput()
-	return err == nil
+	autostartCache.mu.Lock()
+	if !autostartCache.checked.IsZero() && time.Since(autostartCache.checked) < autostartCacheTTL {
+		v := autostartCache.value
+		autostartCache.mu.Unlock()
+		return v
+	}
+	autostartCache.mu.Unlock()
+
+	label := launchDaemonLabel(execPath)
+	_, err = launchctlRun(launchctlProbeTimeout, "print", "system/"+label)
+	ok := err == nil
+	autostartCache.mu.Lock()
+	autostartCache.checked = time.Now()
+	autostartCache.value = ok
+	autostartCache.mu.Unlock()
+	return ok
 }
 
-// RunAutoStart macOS 由 launchctl 管理，无需手动 Run。
-func RunAutoStart() error { return nil }
+// RunAutoStart macOS 非 root 且已装 LaunchDaemon 时，通过提权 kickstart 拉起 root 服务。
+func RunAutoStart() error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	execPath, err := resolveSelfExecutable()
+	if err != nil {
+		return err
+	}
+	label := launchDaemonLabel(execPath)
+	targetFile := launchDaemonPlistPath(execPath)
+	service := "system/" + label
+	fallbackShell := strings.Join([]string{
+		fmt.Sprintf("launchctl print %s >/dev/null 2>&1 || launchctl bootstrap system %s", service, shellQuote(targetFile)),
+		fmt.Sprintf("launchctl enable %s 2>/dev/null || true", service),
+		fmt.Sprintf("launchctl kickstart -k %s", service),
+	}, "; ")
+	return runPrivilegedDarwinAction(
+		execPath,
+		[]string{"kickstart-daemon", label},
+		fallbackShell,
+	)
+}

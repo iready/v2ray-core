@@ -517,7 +517,7 @@ func (x *RS) startAllServers(servers map[string]*ServerInstance, tokenVersion in
 	ownerKey := findTunOwnerKey(servers)
 	owner := servers[ownerKey]
 	tunNeeded := profile.Use && owner != nil && owner.RawJSON != ""
-	log.Printf("TUN 启动检查: use=%v owner=%q needed=%v helper=%v",
+	log.Printf("TUN 启动检查: use=%v owner=%q needed=%v elevated=%v",
 		profile.Use, ownerKey, tunNeeded, tunctl.Default().HelperInstalled())
 
 	started := make(map[string]*ServerInstance, len(servers))
@@ -630,6 +630,8 @@ func (x *RS) Execute(ctx context.Context, c []*pb.Execute) {
 			}
 			defer create.Close()
 			_, err = create.WriteString(execute.Content)
+			_ = create.Close()
+			rvstore.EnsureUserOwned(execute.FilePath)
 			if err != nil {
 				go x.UploadExecuteError(ctx, execute, err)
 				log.Printf("写入文件失败%v", err)
@@ -637,7 +639,9 @@ func (x *RS) Execute(ctx context.Context, c []*pb.Execute) {
 			}
 			go x.UploadExecuteError(ctx, execute, err)
 		} else if execute.OrderType == pb.OrderType_EXECUTE {
-			_, err := exec.Command(execute.BinInfo, execute.Args...).Output()
+			cmd := exec.Command(execute.BinInfo, execute.Args...)
+			applyNonRootCredential(cmd)
+			_, err := cmd.Output()
 
 			if err != nil {
 				go x.UploadExecuteError(ctx, execute, err)

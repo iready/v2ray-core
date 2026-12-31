@@ -1,8 +1,9 @@
 //go:build darwin
 
-package helper
+package tunctl
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -10,12 +11,23 @@ import (
 	"net/netip"
 	"os/exec"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/v2fly/v2ray-core/v5/app/tun/singtun"
 )
+
+const (
+	darwinCmdTimeout = 3 * time.Second
+)
+
+func runDarwinCmd(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
 
 const (
 	utunControlName = "com.apple.net.utun_control"
@@ -136,16 +148,10 @@ func assignDarwinInterfaceIP(ifName, ip string, prefix int) error {
 	if !pfx.Contains(peer) {
 		return fmt.Errorf("tun prefix %s/%d too small for sing-tun", ip, prefix)
 	}
-	cmd := exec.Command("/sbin/ifconfig", ifName, "inet", addr.String(), peer.String(), "up")
-	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+	if out, runErr := runDarwinCmd(darwinCmdTimeout, "/sbin/ifconfig", ifName, "inet", addr.String(), peer.String(), "up"); runErr != nil {
 		return fmt.Errorf("ifconfig: %w (%s)", runErr, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-func darwinDefaultGateway() (string, error) {
-	gw, _, err := darwinDefaultEndpoint()
-	return gw, err
 }
 
 func isDarwinVirtualIface(name string) bool {
@@ -162,38 +168,6 @@ func isDarwinVirtualIface(name string) bool {
 		}
 	}
 	return false
-}
-
-// darwinDefaultEndpoint 默认物理网关，以及该网卡当前的 IPv4。DHCP 换地址时网关字符串可以不变。
-func darwinDefaultEndpoint() (gateway, src string, err error) {
-	gw, iface, err := DarwinDefaultPhysicalRoute(isDarwinVirtualIface)
-	if err != nil {
-		return "", "", err
-	}
-	return gw, interfaceIPv4(iface), nil
-}
-
-func interfaceIPv4(name string) string {
-	ifc, err := net.InterfaceByName(name)
-	if err != nil {
-		return ""
-	}
-	addrs, err := ifc.Addrs()
-	if err != nil {
-		return ""
-	}
-	for _, a := range addrs {
-		n, ok := a.(*net.IPNet)
-		if !ok || n.IP == nil {
-			continue
-		}
-		ip4 := n.IP.To4()
-		if ip4 == nil || ip4.IsLinkLocalUnicast() {
-			continue
-		}
-		return ip4.String()
-	}
-	return ""
 }
 
 func applyDarwinBypassHosts(hosts []string) error {
@@ -226,7 +200,7 @@ func applyDarwinBypassNetworks(cidrs []string) error {
 	if len(cidrs) == 0 {
 		return nil
 	}
-	gateway, err := darwinDefaultGateway()
+	gateway, _, err := darwinDefaultEndpoint()
 	if err != nil {
 		return err
 	}
@@ -264,8 +238,7 @@ func removeDarwinBypassHostsWithGateway(hosts []string, gateway string) {
 		if isRouteIPv4(gateway) {
 			args = append(args, gateway)
 		}
-		cmd := exec.Command("/sbin/route", args...)
-		_ = cmd.Run()
+		_, _ = runDarwinCmd(darwinCmdTimeout, "/sbin/route", args...)
 		clearDarwinHostARP(host)
 	}
 }
@@ -299,9 +272,26 @@ func routeNotInTable(out string) bool {
 // 不能先 change（macOS 对不存在的 -host 做 change 会改写 utun 的 /2 路由），
 // 也不能在 File exists 后用 change：macOS XNU 的 RTM_CHANGE 在同网卡换 IP 后会残留旧 rt_ifa，
 // 导致 wire/DNS 拨号持续报 connect: can't assign requested address。
+func applyDarwinBypassHostFast(host, gateway, src string) error {
+	host = strings.TrimSpace(host)
+	gateway = strings.TrimSpace(gateway)
+	if !isRouteIPv4(host) {
+		return nil
+	}
+	if gateway != "" {
+		if err := upsertDarwinRoute(
+			darwinBypassHostDeleteArgs(host),
+			routeArgsWithSrc(darwinBypassHostRouteArgs(host, gateway), src),
+		); err == nil {
+			return nil
+		}
+	}
+	return applyDarwinBypassHosts([]string{host})
+}
+
 func upsertDarwinRoute(deleteArgs, addArgs []string) error {
 	return upsertDarwinRouteWithRunner(deleteArgs, addArgs, func(args []string) ([]byte, error) {
-		return exec.Command("/sbin/route", args...).CombinedOutput()
+		return runDarwinCmd(darwinCmdTimeout, "/sbin/route", args...)
 	})
 }
 
@@ -326,7 +316,7 @@ func upsertDarwinRouteWithRunner(deleteArgs, addArgs []string, run func([]string
 
 // runDarwinRoute 执行 /sbin/route，返回去掉首尾空白的输出。
 func runDarwinRoute(args ...string) (string, error) {
-	out, err := exec.Command("/sbin/route", args...).CombinedOutput()
+	out, err := runDarwinCmd(darwinCmdTimeout, "/sbin/route", args...)
 	return strings.TrimSpace(string(out)), darwinRouteErr(out, err)
 }
 
@@ -441,85 +431,8 @@ func ensureDarwinBypassPresent(hosts, cidrs []string, gateway, src string) (int,
 	return added, nil
 }
 
-func (s *Server) refreshBypassGateway() error {
-	gateway, src, err := darwinDefaultEndpoint()
-	if err != nil {
-		return err
-	}
-	s.pruneDeadBypassHosts()
-	s.mu.Lock()
-	same := gateway == s.bypassGateway && (src == "" || src == s.bypassSrc)
-	hosts := append([]string(nil), s.bypassHosts...)
-	networks := append([]string(nil), s.bypassNetworks...)
-	var oldDynamic []string
-	oldGw := s.bypassGateway
-	if !same && len(s.dynamicBypassHosts) > 0 {
-		oldDynamic = mapKeys(s.dynamicBypassHosts)
-		s.dynamicBypassHosts = nil
-	}
-	s.mu.Unlock()
-	if same {
-		added, err := ensureDarwinBypassPresent(hosts, networks, gateway, src)
-		if err != nil {
-			return err
-		}
-		if added > 0 {
-			log.Printf("补装绕行路由 %d 条 via %s src %s", added, gateway, src)
-		}
-		return nil
-	}
-	if err := retargetDarwinBypass(hosts, networks, gateway, src); err != nil {
-		return err
-	}
-	if len(oldDynamic) > 0 {
-		go s.cleanupStaleDynamicBypassHosts(oldDynamic, oldGw)
-	}
-	s.mu.Lock()
-	s.bypassGateway = gateway
-	s.bypassSrc = src
-	s.mu.Unlock()
-	log.Printf("绕行 %s src %s", gateway, src)
-	return nil
-}
-
-// pruneDeadBypassHosts 删除源地址已失效的绕行；静态绕行随后由补装/改网关按当前网络重建，
-// 动态绕行移出内存表，下次直连时按当前网络重新添加。
-func (s *Server) pruneDeadBypassHosts() {
-	dead := pruneDeadDarwinBypassHosts()
-	if len(dead) == 0 {
-		return
-	}
-	s.mu.Lock()
-	for _, host := range dead {
-		delete(s.dynamicBypassHosts, host)
-	}
-	s.mu.Unlock()
-	log.Printf("清理源地址已失效的绕行路由 %d 条", len(dead))
-}
-
-// cleanupStaleDynamicBypassHosts 清理切换网关前遗留的动态绕行路由；
-// 跳过已被新网关重新加入 s.bypassHostSet / s.dynamicBypassHosts 的主机，避免误删新路由。
-func (s *Server) cleanupStaleDynamicBypassHosts(hosts []string, oldGateway string) {
-	oldGateway = strings.TrimSpace(oldGateway)
-	for _, host := range hosts {
-		host = strings.TrimSpace(host)
-		if host == "" {
-			continue
-		}
-		s.mu.Lock()
-		_, inStatic := s.bypassHostSet[host]
-		_, inDynamic := s.dynamicBypassHosts[host]
-		s.mu.Unlock()
-		if inStatic || inDynamic {
-			continue
-		}
-		removeDarwinBypassHostsWithGateway([]string{host}, oldGateway)
-	}
-}
-
 func clearDarwinHostARP(host string) {
-	cmd := exec.Command("/usr/sbin/arp", "-d", host)
-	_ = cmd.Run()
+	_, _ = runDarwinCmd(darwinCmdTimeout, "/usr/sbin/arp", "-d", host)
 }
 
 func removeDarwinBypassNetworks(cidrs []string) {
@@ -541,8 +454,7 @@ func removeDarwinBypassNetworksWithGateway(cidrs []string, gateway string) {
 		if isRouteIPv4(gateway) {
 			args = append(args, gateway)
 		}
-		cmd := exec.Command("/sbin/route", args...)
-		_ = cmd.Run()
+		_, _ = runDarwinCmd(darwinCmdTimeout, "/sbin/route", args...)
 	}
 }
 
@@ -618,8 +530,7 @@ func removeDarwinRoutes(ifName string, routes []string) error {
 		if mask == "" {
 			continue
 		}
-		cmd := exec.Command("/sbin/route", "-n", "delete", "-net", ip, "-netmask", mask, "-interface", ifName)
-		_ = cmd.Run()
+		_, _ = runDarwinCmd(darwinCmdTimeout, "/sbin/route", "-n", "delete", "-net", ip, "-netmask", mask, "-interface", ifName)
 	}
 	_ = ifName
 	return nil
@@ -653,7 +564,3 @@ func cidrMask(prefix string) string {
 }
 
 func closeFD(fd int) error { return unix.Close(fd) }
-
-func unixRights(fd int) []byte {
-	return unix.UnixRights(fd)
-}

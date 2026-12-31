@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -16,10 +16,8 @@ import {
   enableTun,
   fetchStatus,
   fetchTunProfile,
-  installTunHelper,
   saveTunProfile,
   tunRuntimeCaption,
-  uninstallTunHelper,
   type StatusSnapshot,
   type TunProfile,
 } from '@/api/client'
@@ -158,7 +156,6 @@ export default function TunPage() {
 
   const extraHosts = profile?.extra_bypass_hosts ?? []
   const cnDnsList = profile?.cn_dns ?? []
-  const showHelper = !!runtime?.features?.privileged_helper
 
   async function refreshRuntime(): Promise<void> {
     const status = await fetchStatus()
@@ -184,32 +181,6 @@ export default function TunPage() {
       setTopologyRefreshKey((k) => k + 1)
     } catch (e) {
       toast.error(apiErrorMessage(e, 'TUN 操作失败'))
-    } finally {
-      setOpsLoading(false)
-    }
-  }
-
-  async function handleInstallHelper(): Promise<void> {
-    setOpsLoading(true)
-    try {
-      await installTunHelper()
-      toast.success('Helper 安装完成')
-      await refreshRuntime()
-    } catch (e) {
-      toast.error(apiErrorMessage(e, '安装失败'))
-    } finally {
-      setOpsLoading(false)
-    }
-  }
-
-  async function handleUninstallHelper(): Promise<void> {
-    setOpsLoading(true)
-    try {
-      await uninstallTunHelper()
-      toast.success('Helper 已拆卸')
-      await refreshRuntime()
-    } catch (e) {
-      toast.error(apiErrorMessage(e, '拆卸失败'))
     } finally {
       setOpsLoading(false)
     }
@@ -339,28 +310,6 @@ export default function TunPage() {
         </div>
         {activeTab === 'tun' ? (
           <div className="flex flex-wrap items-center gap-2">
-            {showHelper && !runtime?.tun_helper_installed ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={opsLoading}
-                onClick={() => void handleInstallHelper()}
-              >
-                安装 Helper
-              </Button>
-            ) : null}
-            {showHelper && runtime?.tun_helper_installed ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={opsLoading}
-                onClick={() => void handleUninstallHelper()}
-              >
-                拆卸 Helper
-              </Button>
-            ) : null}
             <Button
               type="button"
               size="sm"
@@ -386,6 +335,17 @@ export default function TunPage() {
         <DomainRouteSection embedded />
       ) : (
         <>
+          {runtime?.features?.elevated_auth && !runtime?.elevated ? (
+            <div className="border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-2.5 text-sm">
+              <span>当前进程未以管理员/root 提权运行，TUN 暂不可用；请先开启提权自启并提权重启。</span>
+              <Link
+                to="/settings"
+                className="border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap"
+              >
+                前往提权 →
+              </Link>
+            </div>
+          ) : null}
           <TunTopologyCard refreshKey={topologyRefreshKey} />
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <Card>

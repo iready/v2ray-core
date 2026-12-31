@@ -2,11 +2,7 @@
 
 package tunctl
 
-import (
-	"net"
-
-	"github.com/v2fly/v2ray-core/v5/main/z/helper"
-)
+import "net"
 
 // darwinDefaultRouteInterface 读取系统默认路由出口物理网卡（如 en0），忽略 utun 等虚拟隧道口。
 func darwinDefaultRouteInterface() (string, error) {
@@ -29,7 +25,7 @@ func darwinDefaultGateway() (string, error) {
 // 若 OpenVPN 等临时把 default 改到 utun/link#，回退到物理网卡上的 scoped default。
 // 网关对账每次路由变化都会调用，必须读路由表（sysctl），用 route get 会产生路由消息、自己再触发对账。
 func darwinDefaultPhysicalEndpoint() (gateway, src, iface string, err error) {
-	gw, ifc, err := helper.DarwinDefaultPhysicalRoute(isVirtualBindIfaceName)
+	gw, ifc, err := DarwinDefaultPhysicalRoute(isVirtualBindIfaceName)
 	if err != nil {
 		return "", "", "", errNoDefaultRouteIface
 	}

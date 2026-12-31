@@ -463,7 +463,7 @@ func checkTun(snap StatusSnapshot) DiagnoseCheck {
 	}
 	ch.Hint = "检查权限、端口占用或虚拟网卡残留，尝试重开 TUN"
 	if runtime.GOOS == "darwin" {
-		ch.Hint = "检查 Helper 安装与 utun 残留后重开 TUN"
+		ch.Hint = "检查 root 提权状态与 utun 残留后重开 TUN"
 	}
 	return ch
 }
@@ -519,7 +519,7 @@ func checkStaleDNS(snap StatusSnapshot) DiagnoseCheck {
 		if runtime.GOOS == "darwin" {
 			ch.OK = true
 			ch.Level = "ok"
-			ch.Detail = "Helper 接管中"
+			ch.Detail = "本地 DNS 转发接管中"
 			return ch
 		}
 		if len(stale) == 0 {
@@ -785,7 +785,7 @@ func localCNDNSTarget() string {
 	case "linux", "windows":
 		return "127.0.0.1:53"
 	default:
-		// Darwin：helper 监听 :53，转发到 53535 dokodemo。
+		// Darwin：进程内本地 DNS 转发监听 :53，转发到 53535 dokodemo。
 		return "127.0.0.1:53"
 	}
 }
@@ -905,7 +905,7 @@ func synthesizeVerdict(tunOn bool, byID map[string]DiagnoseCheck) (verdict, caus
 	if checkLevel(byID, "tun") == "fail" {
 		return "TUN 未正常启动",
 			"tun_inactive",
-			"查看「TUN 状态」明细，重开 TUN 或安装 Helper"
+			"查看「TUN 状态」明细，确认已提权后重开 TUN"
 	}
 	if checkLevel(byID, "tun_config_rules") == "fail" {
 		return "TUN 代理规则为空",

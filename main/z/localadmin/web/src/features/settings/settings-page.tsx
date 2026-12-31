@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Braces, CheckCircle2, Cloud, Code2, Plus, Shield, Trash2, XCircle } from 'lucide-react'
+import { Braces, CheckCircle2, ChevronDown, ChevronRight, Cloud, Code2, Plus, Shield, Trash2, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { DiagnoseSection } from '@/features/diagnose/diagnose-page'
 import { LogSettingsSection } from '@/features/log/log-page'
@@ -12,6 +12,7 @@ import {
   relaunchAutostart,
   saveConfig,
   uninstallAutostart,
+  waitForElevatedReady,
   type AddressPreset,
   type AgentConfig,
   type StatusSnapshot,
@@ -70,6 +71,7 @@ export default function SettingsPage() {
   const [runtime, setRuntime] = useState<StatusSnapshot | null>(null)
   const [saving, setSaving] = useState(false)
   const [autostartLoading, setAutostartLoading] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
 
   const loadRuntime = useCallback(async () => {
     try {
@@ -176,7 +178,15 @@ export default function SettingsPage() {
     try {
       const r = await installAutostart()
       toast.success(r.message || '已开启自启')
-      await loadRuntime()
+      if (r.restarting) {
+        const ok = await waitForElevatedReady(15000)
+        await loadRuntime()
+        if (ok) {
+          toast.success('已切换为提权运行，TUN 现已可用')
+        }
+      } else {
+        await loadRuntime()
+      }
     } catch (e: unknown) {
       toast.error(apiErrorMessage(e, '开启失败'))
     } finally {
@@ -203,13 +213,19 @@ export default function SettingsPage() {
       const r = await relaunchAutostart()
       toast.success(r.message || '正在提权重启')
       if (!r.elevated) {
-        setTimeout(() => window.location.reload(), 1200)
+        const ok = await waitForElevatedReady(15000)
+        await loadRuntime()
+        if (ok) {
+          toast.success('已切换为提权运行')
+        } else {
+          window.location.reload()
+        }
       } else {
         await loadRuntime()
-        setAutostartLoading(false)
       }
     } catch (e: unknown) {
       toast.error(apiErrorMessage(e, '提权重启失败'))
+    } finally {
       setAutostartLoading(false)
     }
   }
@@ -407,132 +423,146 @@ export default function SettingsPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
-              {cfg.presets.map((p, i) => (
-                <div key={i} className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                  <Input
-                    placeholder="名称"
-                    value={p.name}
-                    onChange={(e) => updatePreset(i, 'name', e.target.value)}
-                    className="sm:w-36"
-                  />
-                  <Input
-                    placeholder="ws://host/rpc"
-                    value={p.url}
-                    onChange={(e) => updatePreset(i, 'url', e.target.value)}
-                    className="flex-1 font-mono text-xs"
-                  />
-                  <Button type="button" variant="destructive" size="sm" onClick={() => removePreset(i)}>
-                    <Trash2 />
-                    删除
-                  </Button>
-                </div>
-              ))}
-              <Button type="button" variant="outline" size="sm" onClick={addPreset}>
-                <Plus />
-                添加预设
-              </Button>
+              <Label htmlFor="token">接入 Token</Label>
+              <Input
+                id="token"
+                placeholder="粘贴接入 Token 后点击「保存并应用」即可连接"
+                value={cfg.token}
+                onChange={(e) => setCfg({ ...cfg, token: e.target.value })}
+              />
             </div>
 
-            <Separator />
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium"
+            >
+              {showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              高级连接选项（服务器地址 / Sign / mTLS）
+            </button>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2 sm:col-span-2">
-                <Label htmlFor="active">当前地址</Label>
-                <Select
-                  id="active"
-                  value={cfg.active}
-                  onChange={(e) => setCfg({ ...cfg, active: e.target.value })}
-                >
-                  <option value="">选择预设</option>
-                  {cfg.presets
-                    .filter((p) => p.name)
-                    .map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {p.name} ({p.url})
-                      </option>
+            {showAdvanced && (
+              <div className="border-border space-y-4 rounded-lg border p-3.5">
+                <div className="space-y-2">
+                  {cfg.presets.map((p, i) => (
+                    <div key={i} className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <Input
+                        placeholder="名称"
+                        value={p.name}
+                        onChange={(e) => updatePreset(i, 'name', e.target.value)}
+                        className="sm:w-36"
+                      />
+                      <Input
+                        placeholder="ws://host/rpc"
+                        value={p.url}
+                        onChange={(e) => updatePreset(i, 'url', e.target.value)}
+                        className="flex-1 font-mono text-xs"
+                      />
+                      <Button type="button" variant="destructive" size="sm" onClick={() => removePreset(i)}>
+                        <Trash2 />
+                        删除
+                      </Button>
+                    </div>
+                  ))}
+                  <Button type="button" variant="outline" size="sm" onClick={addPreset}>
+                    <Plus />
+                    添加预设
+                  </Button>
+                </div>
+
+                <Separator />
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="active">当前地址</Label>
+                    <Select
+                      id="active"
+                      value={cfg.active}
+                      onChange={(e) => setCfg({ ...cfg, active: e.target.value })}
+                    >
+                      <option value="">选择预设</option>
+                      {cfg.presets
+                        .filter((p) => p.name)
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name} ({p.url})
+                          </option>
+                        ))}
+                    </Select>
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label htmlFor="sign">Sign（可选）</Label>
+                    <Input
+                      id="sign"
+                      value={cfg.sign}
+                      onChange={(e) => setCfg({ ...cfg, sign: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <Separator />
+
+                <div className="space-y-3">
+                  <Label>mTLS（仅 wss）</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {(['off', 'embed', 'file'] as const).map((tlsMode) => (
+                      <Button
+                        key={tlsMode}
+                        type="button"
+                        size="sm"
+                        variant={cfg.tls.mode === tlsMode ? 'default' : 'outline'}
+                        onClick={() => setCfg({ ...cfg, tls: { ...cfg.tls, mode: tlsMode } })}
+                      >
+                        {tlsMode === 'off' ? '关闭' : tlsMode === 'embed' ? '内嵌证书' : '文件'}
+                      </Button>
                     ))}
-                </Select>
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="token">Token</Label>
-                <Input
-                  id="token"
-                  value={cfg.token}
-                  onChange={(e) => setCfg({ ...cfg, token: e.target.value })}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="sign">Sign（可选）</Label>
-                <Input
-                  id="sign"
-                  value={cfg.sign}
-                  onChange={(e) => setCfg({ ...cfg, sign: e.target.value })}
-                />
-              </div>
-            </div>
-
-            <Separator />
-
-            <div className="space-y-3">
-              <Label>mTLS（仅 wss）</Label>
-              <div className="flex flex-wrap gap-2">
-                {(['off', 'embed', 'file'] as const).map((tlsMode) => (
-                  <Button
-                    key={tlsMode}
-                    type="button"
-                    size="sm"
-                    variant={cfg.tls.mode === tlsMode ? 'default' : 'outline'}
-                    onClick={() => setCfg({ ...cfg, tls: { ...cfg.tls, mode: tlsMode } })}
-                  >
-                    {tlsMode === 'off' ? '关闭' : tlsMode === 'embed' ? '内嵌证书' : '文件'}
-                  </Button>
-                ))}
-              </div>
-              {cfg.tls.mode === 'embed' && (
-                <p className="text-muted-foreground text-xs">
-                  使用编译时打入二进制的根 CA 与 P12 客户端证书。
-                </p>
-              )}
-              {cfg.tls.mode === 'file' && (
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Input
-                    placeholder="CA 文件路径（默认 ~/Downloads/顶级证书.pem）"
-                    value={cfg.tls.ca_file || ''}
-                    onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, ca_file: e.target.value } })}
-                  />
-                  <Input
-                    placeholder="客户端证书 PEM"
-                    value={cfg.tls.cert_file || ''}
-                    onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, cert_file: e.target.value } })}
-                  />
-                  <Input
-                    placeholder="客户端私钥"
-                    value={cfg.tls.key_file || ''}
-                    onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, key_file: e.target.value } })}
-                  />
-                  <Input
-                    placeholder="P12 文件路径（与 PEM 二选一）"
-                    value={cfg.tls.p12_file || ''}
-                    onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, p12_file: e.target.value } })}
-                  />
-                  <Input
-                    type="password"
-                    placeholder="P12 密码"
-                    value={cfg.tls.p12_pass || ''}
-                    onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, p12_pass: e.target.value } })}
-                  />
-                  <Input
-                    placeholder="Server Name（可选）"
-                    value={cfg.tls.server_name || ''}
-                    onChange={(e) =>
-                      setCfg({ ...cfg, tls: { ...cfg.tls, server_name: e.target.value } })
-                    }
-                  />
+                  </div>
+                  {cfg.tls.mode === 'embed' && (
+                    <p className="text-muted-foreground text-xs">
+                      使用编译时打入二进制的根 CA 与 P12 客户端证书。
+                    </p>
+                  )}
+                  {cfg.tls.mode === 'file' && (
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <Input
+                        placeholder="CA 文件路径（默认 ~/Downloads/顶级证书.pem）"
+                        value={cfg.tls.ca_file || ''}
+                        onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, ca_file: e.target.value } })}
+                      />
+                      <Input
+                        placeholder="客户端证书 PEM"
+                        value={cfg.tls.cert_file || ''}
+                        onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, cert_file: e.target.value } })}
+                      />
+                      <Input
+                        placeholder="客户端私钥"
+                        value={cfg.tls.key_file || ''}
+                        onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, key_file: e.target.value } })}
+                      />
+                      <Input
+                        placeholder="P12 文件路径（与 PEM 二选一）"
+                        value={cfg.tls.p12_file || ''}
+                        onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, p12_file: e.target.value } })}
+                      />
+                      <Input
+                        type="password"
+                        placeholder="P12 密码"
+                        value={cfg.tls.p12_pass || ''}
+                        onChange={(e) => setCfg({ ...cfg, tls: { ...cfg.tls, p12_pass: e.target.value } })}
+                      />
+                      <Input
+                        placeholder="Server Name（可选）"
+                        value={cfg.tls.server_name || ''}
+                        onChange={(e) =>
+                          setCfg({ ...cfg, tls: { ...cfg.tls, server_name: e.target.value } })
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
             <div className="flex justify-end pt-1">
               <Button onClick={() => void handleSave()} disabled={saving}>
@@ -552,8 +582,8 @@ export default function SettingsPage() {
             </CardTitle>
             <CardDescription>
               {showElevatedAuth
-                ? 'Windows 开 TUN 需管理员；可注册提权自启或立即提权重启'
-                : '注册 LaunchAgent，登录后自动拉起 rocket'}
+                ? '开 TUN 需提权运行；可注册提权自启或立即提权重启'
+                : '注册自启服务，登录后自动拉起 rocket'}
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center justify-between gap-3">

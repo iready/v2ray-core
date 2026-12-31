@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { Activity, Loader2, Moon, Network, ScanSearch, Server, Settings2, Sun } from 'lucide-react'
 import { toast } from 'sonner'
 import { apiErrorMessage, disableTun, enableTun } from '@/api/client'
@@ -18,6 +18,7 @@ const navItems = [
 
 export function AppShell() {
   const { pathname } = useLocation()
+  const navigate = useNavigate()
   const wide = pathname.startsWith('/mitm')
   const { status } = useSharedStatus({ intervalMs: 5000 })
   const hasEditableServers = useHasEditableServers(status)
@@ -31,7 +32,17 @@ export function AppShell() {
   const mitmCount = status?.mitm_tapped_count ?? 0
 
   const toggleTun = async () => {
-    if (!status?.agent_ready || tunBusy) return
+    if (tunBusy) return
+    if (!status?.agent_ready) {
+      toast.info('请先完成连接配置（输入 Token）')
+      navigate('/settings')
+      return
+    }
+    if (!tunOn && status.features?.elevated_auth && !status.elevated) {
+      toast.info('开启 TUN 需要提权运行，请先开启提权自启')
+      navigate('/settings')
+      return
+    }
     setTunBusy(true)
     try {
       if (tunOn) {
@@ -116,8 +127,16 @@ export function AppShell() {
                 <button
                   type="button"
                   onClick={() => void toggleTun()}
-                  disabled={!status.agent_ready || tunBusy}
-                  title={tunOn ? '点击关闭 TUN' : '点击开启 TUN'}
+                  disabled={tunBusy}
+                  title={
+                    !status.agent_ready
+                      ? '请先完成连接配置'
+                      : !tunOn && status.features?.elevated_auth && !status.elevated
+                        ? '开启 TUN 需要提权运行，点击前往设置'
+                        : tunOn
+                          ? '点击关闭 TUN'
+                          : '点击开启 TUN'
+                  }
                   className={cn(
                     'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50',
                     tunOn

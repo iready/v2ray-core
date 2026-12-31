@@ -70,13 +70,12 @@ func main() {
 	addrFlag := flag.String("addr", "", "Rocket WebSocket 地址，如 127.0.0.1:49915/rpc 或 ws://host/rpc")
 	adminPort := flag.Int("admin-port", 19527, "本地配置后台端口")
 	adminMode := flag.String("admin", "on", "本地后台: on | off")
-	installHelper := flag.Bool("install-helper", false, "安装 macOS Privileged Helper（需管理员授权）")
-	uninstallHelper := flag.Bool("uninstall-helper", false, "拆卸 macOS Privileged Helper（需管理员授权）")
-	installAutostart := flag.Bool("install-autostart", false, "注册登录自启（macOS LaunchAgent / Windows 提权计划任务）")
+	installAutostart := flag.Bool("install-autostart", false, "注册提权登录自启（macOS LaunchDaemon / Windows 提权计划任务）")
 	uninstallAutostart := flag.Bool("uninstall-autostart", false, "取消登录自启")
 	dumpConfig := flag.Bool("dump-config", false, "打印服务端下发的 v2fly 配置后退出")
 	dumpConfigView := flag.String("dump-config-view", "all", "与 -dump-config 联用：all | merged | raw | <实例key> | <key>:merged")
 	relaunchWait := flag.Int("relaunch-wait", 0, "内部：等该 PID 退出后再继续")
+	noBrowser := flag.Bool("no-browser", false, "禁止启动时自动打开浏览器")
 	pprofAddr := flag.String("pprof", "", "诊断用 pprof 监听地址，如 127.0.0.1:6060；默认关闭")
 	flag.Parse()
 
@@ -109,27 +108,11 @@ func main() {
 		return
 	}
 
-	if *installHelper {
-		if err := tunctl.InstallHelper(tunctl.HelperBinaryPath()); err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("Helper 已安装")
-		return
-	}
-
-	if *uninstallHelper {
-		if err := tunctl.UninstallHelper(); err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("Helper 已拆卸")
-		return
-	}
-
 	if *installAutostart {
 		if err := regService.InstallAutoStart(); err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("已注册登录自启（Windows 为提权计划任务，创建时需管理员）")
+		log.Printf("已注册提权登录自启（macOS LaunchDaemon / Windows 提权计划任务）")
 		return
 	}
 
@@ -147,6 +130,9 @@ func main() {
 			log.Printf("提权自启任务运行失败: %v（将以普通权限继续，TUN 可能不可用）", err)
 		} else {
 			log.Printf("已通过计划任务提权启动，本进程退出")
+			if shouldAutoOpenBrowser(*noBrowser, *adminMode) {
+				openBrowser(fmt.Sprintf("http://127.0.0.1:%d", *adminPort))
+			}
 			return
 		}
 	}
@@ -237,10 +223,14 @@ func main() {
 				msg := fmt.Sprintf("已有实例 PID=%d · 后台 http://127.0.0.1:%d\n本进程退出，请先关掉旧进程再启动", pid, port)
 				log.Print(msg)
 				notify.Info("Rocket 已在运行", msg)
+				if shouldAutoOpenBrowser(*noBrowser, *adminMode) {
+					openBrowser(fmt.Sprintf("http://127.0.0.1:%d", port))
+				}
 				return
 			}
 			// KeepAlive 会在退出后 10s 再拉起，直接退出就是每 10s 一条通知；在这里等旧实例退出后接管。
 			log.Printf("已有实例 PID=%d · 后台 http://127.0.0.1:%d，等待其退出后接管", pid, port)
+			waitRT := file.Runtime
 			for ok {
 				select {
 				case reason := <-rt.exitRequested:
@@ -248,11 +238,12 @@ func main() {
 					return
 				case <-time.After(2 * time.Second):
 				}
-				file, loadErr = adminStore.RVStore().Load()
-				if loadErr != nil {
-					break
+				if latest, reloadErr := adminStore.RVStore().Load(); reloadErr != nil {
+					log.Printf("等待旧实例退出期间读取 agent.json 失败，继续以 PID=%d 判定: %v", waitRT.PID, reloadErr)
+				} else if latest.Runtime.PID > 0 {
+					waitRT = latest.Runtime
 				}
-				_, _, ok = localadmin.ExistingInstance(file.Runtime, *adminPort)
+				_, _, ok = localadmin.ExistingInstance(waitRT, *adminPort)
 			}
 		}
 	}
@@ -311,11 +302,19 @@ func main() {
 		msg := fmt.Sprintf("本地后台已就绪，请打开 http://127.0.0.1:%d 完成设置", rt.adminPort)
 		log.Print(msg)
 		notify.Info("Rocket", msg)
+		if shouldAutoOpenBrowser(*noBrowser, *adminMode) {
+			openBrowser(fmt.Sprintf("http://127.0.0.1:%d", rt.adminPort))
+		}
 	}
 	log.Printf("rocket 运行中 · 本地后台 http://127.0.0.1:%d · 按 Ctrl+C 退出", rt.adminPort)
 
 	reason := <-rt.exitRequested
 	rt.shutdown(reason)
+	if reason == "admin_restart" && regService.ManagedByLaunchAgent() {
+		// LaunchDaemon KeepAlive(SuccessfulExit=false) 下用非 0 退出码触发 launchd 重拉，
+		// 而 admin_stop 正常退出码 0 保持停止。
+		os.Exit(75)
+	}
 }
 
 func (rt *runtime) refreshSnapshot() {

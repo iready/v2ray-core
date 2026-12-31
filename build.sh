@@ -96,7 +96,8 @@ print_usage() {
 
   --os <target>         目标平台: windows（默认）| darwin | linux | all
   -r, --reuse-last      沿用上次/默认构建选择，全程无提问
-  --install-startup     Windows：编完后安装到 ~/.rv/bin/rocket.exe、注册提权计划任务并重启校验
+  --install-startup     Windows/macOS：编完后注册/刷新自启并重启校验
+  --restart-darwin      macOS：不重新编译，刷新 LaunchDaemon（清理旧 Agent/Helper + 孤立进程）并重启校验
   -h, --help            显示此帮助
 
 示例:
@@ -277,6 +278,55 @@ install_windows_startup() {
   exit 1
 }
 
+restart_darwin_launchagent() {
+  local expected_build="${1:-}"
+  local bin="$SCRIPT_DIR/build/rocket"
+  local label service i status_json print_out daemon_pid
+
+  if [[ "$(uname -s 2>/dev/null)" != "Darwin" ]]; then
+    echo "darwin 重启仅支持 macOS" >&2
+    exit 1
+  fi
+  if [[ ! -x "$bin" ]]; then
+    echo "缺少可执行文件: $bin" >&2
+    exit 1
+  fi
+  if ! codesign --verify --deep --strict "$bin" >/dev/null 2>&1; then
+    echo "codesign 校验失败，拒绝重启以免断网: $bin" >&2
+    exit 1
+  fi
+
+  label="rocket.rocket"
+  service="system/${label}"
+
+  "$bin" -install-autostart || {
+    echo "刷新 macOS LaunchDaemon 失败" >&2
+    exit 1
+  }
+
+  for i in $(seq 1 45); do
+    status_json="$(curl --noproxy 127.0.0.1 -fsS --max-time 2 http://127.0.0.1:19527/api/status 2>/dev/null || true)"
+    if [[ -n "$status_json" && "$status_json" == *"\"elevated\":true"* ]]; then
+      if [[ -z "$expected_build" || "$status_json" == *"\"client_build\":\"${expected_build}\""* ]]; then
+        print_out="$(launchctl print "$service" 2>&1 || true)"
+        if [[ "$print_out" == *"state = running"* ]]; then
+          daemon_pid="$(printf '%s\n' "$print_out" | awk '/^\tpid = /{print $3; exit}')"
+          echo "rocket darwin ok (${i}s, pid=${daemon_pid:-unknown}, build=${expected_build:-current})"
+          return 0
+        fi
+      fi
+    fi
+    sleep 1
+  done
+
+  echo "rocket darwin 未就绪、未提权或版本不匹配 (期望 ${expected_build:-any})" >&2
+  echo "=== launchctl print $service ===" >&2
+  launchctl print "$service" 2>&1 | tail -n 30 >&2 || true
+  echo "=== /tmp/rocket.err ===" >&2
+  tail -n 30 /tmp/rocket.err 2>&1 >&2 || true
+  exit 1
+}
+
 # 覆盖本机 GOTOOLCHAIN=local / GOSUMDB=off，按 go.mod 的 toolchain 拉对应 Go。
 ensure_go_toolchain() {
   local toolchain sumdb
@@ -296,6 +346,7 @@ ensure_go_toolchain() {
 parse_args() {
   CLI_TARGET=""
   INSTALL_STARTUP=0
+  RESTART_DARWIN=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --os)
@@ -311,6 +362,7 @@ parse_args() {
         ;;
       -r | --reuse-last) REUSE_LAST=1; shift ;;
       --install-startup) INSTALL_STARTUP=1; shift ;;
+      --restart-darwin) RESTART_DARWIN=1; shift ;;
       -h | --help) print_usage; exit 0 ;;
       *)
         echo "未知参数: $1"
@@ -504,6 +556,11 @@ parse_args "$@"
 ensure_windows_system_path
 ensure_macos_tool_path
 
+if [[ ${RESTART_DARWIN:-0} -eq 1 ]]; then
+  restart_darwin_launchagent ""
+  exit 0
+fi
+
 # 创建构建目录
 mkdir -p build
 
@@ -627,7 +684,6 @@ else
 fi
 
 CLIENT_PKG=github.com/v2fly/v2ray-core/v5/main/z/client
-HELPER_PKG=github.com/v2fly/v2ray-core/v5/main/z/cmd/v2ray-helper
 BUILT_LINUX=0
 BUILT_WINDOWS=0
 BUILT_DARWIN=0
@@ -638,12 +694,9 @@ if target_enabled darwin; then
   BUILT_DARWIN=1
   echo "构建 macOS ARM64..."
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket.tmp "$CLIENT_PKG" && mv -f build/rocket.tmp build/rocket || { rm -f build/rocket.tmp; exit 1; }
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/v2ray-helper.tmp "$HELPER_PKG" && mv -f build/v2ray-helper.tmp build/v2ray-helper || { rm -f build/v2ray-helper.tmp; exit 1; }
-  # launchd plist 已 go:embed 进 rocket，安装 Helper 时写出，无需旁路拷贝 plist。
 
   echo "构建 macOS x86_64..."
   CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket-darwin-x86 "$CLIENT_PKG" || exit 1
-  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/v2ray-helper-darwin-x86 "$HELPER_PKG" || exit 1
 fi
 
 if target_enabled linux; then
@@ -689,9 +742,7 @@ if [[ $MAKE_ZIP -eq 1 ]]; then
     build/rocket \
     build/rocket-darwin-x86 \
     build/rocket-linux \
-    build/rocket.exe \
-    build/v2ray-helper \
-    build/v2ray-helper-darwin-x86
+    build/rocket.exe
   do
     [[ -f "$f" ]] && zip_args+=("$f")
   done
@@ -709,9 +760,12 @@ echo "构建文件："
 ls -la build/
 
 if [[ ${INSTALL_STARTUP:-0} -eq 1 ]]; then
-  if [[ ${BUILT_WINDOWS:-0} -ne 1 ]]; then
-    echo "--install-startup 需要本次编出 Windows（--os windows|all）" >&2
+  if [[ ${BUILT_WINDOWS:-0} -eq 1 ]] && is_windows_host; then
+    install_windows_startup
+  elif [[ ${BUILT_DARWIN:-0} -eq 1 ]] && [[ "$(uname -s 2>/dev/null)" == "Darwin" ]]; then
+    restart_darwin_launchagent "$CLIENT_BUILD"
+  else
+    echo "--install-startup 需要本次编出当前宿主平台产物（Windows 或 macOS）" >&2
     exit 1
   fi
-  install_windows_startup
 fi

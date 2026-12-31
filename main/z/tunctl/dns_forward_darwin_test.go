@@ -1,6 +1,6 @@
 //go:build darwin
 
-package helper
+package tunctl
 
 import "testing"
 

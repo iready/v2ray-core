@@ -184,19 +184,3 @@ func (h *Handler) PostTunDisable(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, tunctl.Default().Status())
 }
-
-func (h *Handler) PostTunInstallHelper(c *gin.Context) {
-	if err := tunctl.InstallHelper(tunctl.HelperBinaryPath()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "helper_installed": tunctl.Default().HelperInstalled()})
-}
-
-func (h *Handler) PostTunUninstallHelper(c *gin.Context) {
-	if err := tunctl.UninstallHelper(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "helper_installed": tunctl.Default().HelperInstalled()})
-}
