@@ -3,7 +3,9 @@ package notify
 
 import "log"
 
-// Info 弹出桌面通知；非桌面平台直接跳过。
+var notifySem = make(chan struct{}, 2)
+
+// Info 异步弹出桌面通知；非桌面平台或队列已满时直接跳过，绝不阻塞启动/关闭主链路。
 func Info(title, body string) {
 	if !desktopEnabled() {
 		return
@@ -11,9 +13,16 @@ func Info(title, body string) {
 	if title == "" {
 		title = "Rocket"
 	}
-	if err := show(title, body); err != nil {
-		log.Printf("桌面通知失败: %v (%s: %s)", err, title, body)
-		return
+	select {
+	case notifySem <- struct{}{}:
+		go func() {
+			defer func() { <-notifySem }()
+			if err := show(title, body); err != nil {
+				log.Printf("桌面通知失败: %v (%s: %s)", err, title, body)
+				return
+			}
+			log.Printf("桌面通知: %s — %s", title, body)
+		}()
+	default:
 	}
-	log.Printf("桌面通知: %s — %s", title, body)
 }

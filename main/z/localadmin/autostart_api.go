@@ -75,10 +75,14 @@ func (h *Handler) PostAutostartUninstall(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	msg := "已关闭提权自启"
+	if goruntime.GOOS == "darwin" && tunctl.IsElevated() && regService.ManagedByLaunchAgent() {
+		msg = "已关闭登录提权自启（当前运行实例不受影响，重启后不再自动拉起）"
+	}
 	c.JSON(http.StatusOK, AutostartStatus{
 		Elevated:  tunctl.IsElevated(),
 		Installed: false,
-		Message:   "已关闭提权自启",
+		Message:   msg,
 	})
 }
 

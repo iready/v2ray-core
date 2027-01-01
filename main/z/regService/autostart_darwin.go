@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 const (
 	launchDaemonDir        = "/Library/LaunchDaemons"
+	menubarAgentLabel      = "rocket.menubar"
 	launchctlTimeout       = 10 * time.Second
 	launchctlProbeTimeout  = 3 * time.Second
 	launchctlBootoutWait   = 5 * time.Second
@@ -136,6 +138,108 @@ func buildLaunchDaemonPlist(label, execPath, workDir, baseName, dataDir, loginUs
 </dict>
 </plist>
 `, xLabel, xExec, xWorkDir, xBase, xBase, xDataDir, xUser, uid, gid), nil
+}
+
+// buildMenubarAgentPlist 生成当前登录用户会话（Aqua）下的菜单栏状态图标 LaunchAgent plist。
+func buildMenubarAgentPlist(execPath, workDir string) (string, error) {
+	xLabel, err := xmlEscapeString(menubarAgentLabel)
+	if err != nil {
+		return "", fmt.Errorf("escape label: %w", err)
+	}
+	xExec, err := xmlEscapeString(execPath)
+	if err != nil {
+		return "", fmt.Errorf("escape execPath: %w", err)
+	}
+	xWorkDir, err := xmlEscapeString(workDir)
+	if err != nil {
+		return "", fmt.Errorf("escape workDir: %w", err)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>%s</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>%s</string>
+        <string>-menubar</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>WorkingDirectory</key>
+    <string>%s</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/rocket-menubar.err</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/rocket-menubar.out</string>
+</dict>
+</plist>
+`, xLabel, xExec, xWorkDir), nil
+}
+
+func menubarAgentPlistPath(loginHome string) string {
+	return filepath.Join(loginHome, "Library", "LaunchAgents", menubarAgentLabel+".plist")
+}
+
+func installMenubarAgent(execPath, loginHome string, uid, gid int) {
+	if loginHome == "" || uid <= 0 {
+		return
+	}
+	plistContent, err := buildMenubarAgentPlist(execPath, filepath.Dir(execPath))
+	if err != nil {
+		log.Printf("build menubar plist: %v", err)
+		return
+	}
+	agentsDir := filepath.Join(loginHome, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		log.Printf("mkdir LaunchAgents for menubar: %v", err)
+		return
+	}
+	plistPath := menubarAgentPlistPath(loginHome)
+	if err := writePlistAtomic(plistPath, []byte(plistContent)); err != nil {
+		log.Printf("write menubar plist: %v", err)
+		return
+	}
+	if os.Geteuid() == 0 {
+		_ = os.Chown(agentsDir, uid, gid)
+		_ = os.Chown(plistPath, uid, gid)
+	}
+	domain := fmt.Sprintf("gui/%d", uid)
+	service := domain + "/" + menubarAgentLabel
+	_, _ = launchctlRun(launchctlProbeTimeout, "bootout", service)
+	_, _ = launchctlRun(launchctlProbeTimeout, "bootout", domain, plistPath)
+	_, _ = launchctlRun(launchctlProbeTimeout, "enable", service)
+	if out, err := launchctlRun(launchctlTimeout, "bootstrap", domain, plistPath); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already bootstrapped") {
+			log.Printf("bootstrap menubar LaunchAgent skipped: %v (%s)", err, msg)
+			return
+		}
+	}
+	_, _ = launchctlRun(launchctlProbeTimeout, "kickstart", "-k", service)
+}
+
+func uninstallMenubarAgent(loginHome string, uid int) {
+	if uid > 0 {
+		_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d/%s", uid, menubarAgentLabel))
+	}
+	if loginHome != "" {
+		plistPath := menubarAgentPlistPath(loginHome)
+		if uid > 0 {
+			_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d", uid), plistPath)
+		}
+		_ = os.Remove(plistPath)
+	}
 }
 
 func privilegedHookScript(execPath string) string {
@@ -291,6 +395,7 @@ func installAutoStart(keepCaller bool) error {
 	if ManagedByLaunchAgent() && os.Geteuid() == 0 {
 		if old, err := os.ReadFile(targetFile); err == nil && string(old) == string(newPlist) {
 			if _, err := launchctlRun(launchctlProbeTimeout, "print", service); err == nil {
+				installMenubarAgent(execPath, loginHome, uid, gid)
 				return nil
 			}
 		}
@@ -343,6 +448,7 @@ func installAutoStart(keepCaller bool) error {
 				return fmt.Errorf("launchctl kickstart: %w (%s)", err, msg)
 			}
 		}
+		installMenubarAgent(execPath, loginHome, uid, gid)
 		invalidateAutostartCache()
 		return nil
 	}
@@ -400,6 +506,7 @@ func installAutoStart(keepCaller bool) error {
 	); err != nil {
 		return fmt.Errorf("install LaunchDaemon: %w", err)
 	}
+	installMenubarAgent(execPath, loginHome, uid, gid)
 	invalidateAutostartCache()
 	return nil
 }
@@ -416,16 +523,24 @@ func UninstallAutoStart() error {
 	service := "system/" + label
 
 	if os.Geteuid() == 0 {
-		_, _ = launchctlRun(launchctlTimeout, "bootout", service)
-		_, _ = launchctlRun(launchctlTimeout, "bootout", "system", targetFile)
-		waitLaunchDaemonBootout(service, launchctlBootoutWait)
-		_, _ = launchctlRun(launchctlTimeout, "disable", service)
-		_ = os.Remove(targetFile)
+		if ManagedByLaunchAgent() {
+			// 在 LaunchDaemon 自身进程内被 Web UI 触发卸载时，若对自身执行 launchctl bootout 会立即收到 SIGTERM 导致 HTTP 断连；
+			// 先删除 plist 并 disable，保留当前运行中的实例，下次登录/重启即不再拉起。
+			_, _ = launchctlRun(launchctlTimeout, "disable", service)
+			_ = os.Remove(targetFile)
+		} else {
+			_, _ = launchctlRun(launchctlTimeout, "bootout", service)
+			_, _ = launchctlRun(launchctlTimeout, "bootout", "system", targetFile)
+			waitLaunchDaemonBootout(service, launchctlBootoutWait)
+			_, _ = launchctlRun(launchctlTimeout, "disable", service)
+			_ = os.Remove(targetFile)
+		}
 		if uid > 0 && loginHome != "" {
 			agentPlist := filepath.Join(loginHome, "Library", "LaunchAgents", "rocket.plist")
 			_, _ = launchctlRun(launchctlProbeTimeout, "bootout", fmt.Sprintf("gui/%d/%s", uid, label))
 			_ = os.Remove(agentPlist)
 		}
+		uninstallMenubarAgent(loginHome, uid)
 		invalidateAutostartCache()
 		return nil
 	}
@@ -445,6 +560,7 @@ func UninstallAutoStart() error {
 		[]string{"uninstall-daemon", label, uidStr, loginHome},
 		fallbackShell,
 	)
+	uninstallMenubarAgent(loginHome, uid)
 	invalidateAutostartCache()
 	return err
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/v2fly/v2ray-core/v5/main/z/domainreq"
 	"github.com/v2fly/v2ray-core/v5/main/z/localadmin"
 	"github.com/v2fly/v2ray-core/v5/main/z/localconfig"
+	"github.com/v2fly/v2ray-core/v5/main/z/menubar"
 	"github.com/v2fly/v2ray-core/v5/main/z/mitmctl"
 	"github.com/v2fly/v2ray-core/v5/main/z/notify"
 	pb "github.com/v2fly/v2ray-core/v5/main/z/proto"
@@ -76,8 +77,16 @@ func main() {
 	dumpConfigView := flag.String("dump-config-view", "all", "与 -dump-config 联用：all | merged | raw | <实例key> | <key>:merged")
 	relaunchWait := flag.Int("relaunch-wait", 0, "内部：等该 PID 退出后再继续")
 	noBrowser := flag.Bool("no-browser", false, "禁止启动时自动打开浏览器")
+	menubarMode := flag.Bool("menubar", false, "以 macOS 菜单栏状态图标模式运行")
 	pprofAddr := flag.String("pprof", "", "诊断用 pprof 监听地址，如 127.0.0.1:6060；默认关闭")
 	flag.Parse()
+
+	if *menubarMode {
+		if err := menubar.Run(*adminPort); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if dir, err := applog.Start(); err != nil {
 		log.Printf("日志落盘失败: %v", err)
@@ -307,6 +316,7 @@ func main() {
 		}
 	}
 	log.Printf("rocket 运行中 · 本地后台 http://127.0.0.1:%d · 按 Ctrl+C 退出", rt.adminPort)
+	tunctl.StartWakeWatch(rt.ctx, rt.onSystemWake)
 
 	reason := <-rt.exitRequested
 	rt.shutdown(reason)
@@ -315,6 +325,26 @@ func main() {
 		// 而 admin_stop 正常退出码 0 保持停止。
 		os.Exit(75)
 	}
+}
+
+func (rt *runtime) onSystemWake(slept time.Duration) {
+	log.Printf("phase=system_wake slept=%s", slept.Round(time.Second))
+	if rt.getAgentConfig().EffectiveMode() == "local" {
+		return
+	}
+	rs := rt.getRS()
+	if rs == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(rt.ctx, 15*time.Second)
+		defer cancel()
+		if _, err := rs.Reconnect(ctx); err != nil {
+			log.Printf("phase=system_wake_reconnect err=%v", err)
+		} else {
+			log.Printf("phase=system_wake_reconnect result=ok")
+		}
+	}()
 }
 
 func (rt *runtime) refreshSnapshot() {

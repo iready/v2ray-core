@@ -257,3 +257,27 @@ func reconcileGateway(gen uint64) {
 		}
 	}
 }
+
+// ForceWakeReconcile 在系统从休眠唤醒后强制刷新本地网络状态：
+// 即便连回同一 Wi-Fi（网关与 IP 未变），也重置 DoH 连接池并补装绕行、TUN 路由与系统 DNS。
+func ForceWakeReconcile() {
+	if ext := detectExternalVPNIface(defaultManager.IfName()); ext != "" {
+		log.Printf("phase=system_wake_reconcile skipped=external_vpn(%s)", ext)
+		return
+	}
+	log.Printf("phase=system_wake_reconcile result=begin")
+	dns.ResetLocalDoH()
+	if err := defaultManager.RefreshBypass(); err != nil {
+		log.Printf("wake refresh bypass: %v", err)
+	}
+	if hijackWanted(liveHijackInputs()) {
+		if err := defaultManager.EnsureRoutes(); err != nil {
+			log.Printf("wake ensure tun routes: %v", err)
+		}
+		if err := defaultManager.EnsureDNS(); err != nil {
+			log.Printf("wake ensure tun dns: %v", err)
+		}
+		flushDarwinDNSCache()
+	}
+	log.Printf("phase=system_wake_reconcile result=done")
+}

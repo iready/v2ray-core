@@ -59,6 +59,36 @@ func TestBuildLaunchDaemonPlistInteractive(t *testing.T) {
 	}
 }
 
+func TestBuildMenubarAgentPlist(t *testing.T) {
+	plist, err := buildMenubarAgentPlist("/Users/zyq/code/v2ray/build/rocket", "/Users/zyq/code/v2ray/build")
+	if err != nil {
+		t.Fatalf("buildMenubarAgentPlist returned error: %v", err)
+	}
+
+	dec := xml.NewDecoder(strings.NewReader(plist))
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("generated menubar plist is not valid XML: %v\n%s", err, plist)
+		}
+	}
+
+	for _, want := range []string{
+		"<string>rocket.menubar</string>",
+		"<string>/Users/zyq/code/v2ray/build/rocket</string>",
+		"<string>-menubar</string>",
+		"<key>LimitLoadToSessionType</key>\n    <string>Aqua</string>",
+		"<key>SuccessfulExit</key>\n        <false/>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("menubar plist missing %q:\n%s", want, plist)
+		}
+	}
+}
+
 func TestBuildLaunchDaemonPlistXMLEscape(t *testing.T) {
 	plist, err := buildLaunchDaemonPlist(
 		"rocket.a&b",

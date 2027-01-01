@@ -692,11 +692,15 @@ ensure_go_toolchain
 
 if target_enabled darwin; then
   BUILT_DARWIN=1
-  echo "构建 macOS ARM64..."
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket.tmp "$CLIENT_PKG" && mv -f build/rocket.tmp build/rocket || { rm -f build/rocket.tmp; exit 1; }
+  DARWIN_CGO=0
+  if [[ "$(uname -s 2>/dev/null)" == "Darwin" ]] && command -v clang >/dev/null 2>&1; then
+    DARWIN_CGO=1
+  fi
+  echo "构建 macOS ARM64 (CGO_ENABLED=${DARWIN_CGO})..."
+  CGO_ENABLED=$DARWIN_CGO GOOS=darwin GOARCH=arm64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket.tmp "$CLIENT_PKG" && mv -f build/rocket.tmp build/rocket || { rm -f build/rocket.tmp; exit 1; }
 
-  echo "构建 macOS x86_64..."
-  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket-darwin-x86 "$CLIENT_PKG" || exit 1
+  echo "构建 macOS x86_64 (CGO_ENABLED=${DARWIN_CGO})..."
+  CGO_ENABLED=$DARWIN_CGO GOOS=darwin GOARCH=amd64 go build $BUILD_FLAGS -ldflags "$LDFLAGS" -o build/rocket-darwin-x86 "$CLIENT_PKG" || exit 1
 fi
 
 if target_enabled linux; then
